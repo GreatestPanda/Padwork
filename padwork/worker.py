@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import traceback
@@ -11,22 +12,65 @@ import numpy as np
 
 
 def say(**k):
+    if 'step' in k:
+        if 'download' not in k:
+            clock(k['step'])
+            if k['step'] != 'Done' and on_battery():
+                k['step'] += ' (much faster when plugged in)'
     sys.stdout.write(json.dumps(k, ensure_ascii=True) + '\n')
     sys.stdout.flush()
 
 
-def gentle():
-    """run in the background without slowing the computer down"""
+def settle_in():
+    """Work in the background without slowing the computer down, but at full speed. On battery, Windows runs programs
+    without a window at a low clock speed unless they ask for more, and it lets the PC fall asleep while they work."""
+    if sys.platform != 'win32':
+        os.nice(5)
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Throttling(ctypes.Structure):
+        _fields_ = [('Version', w.ULONG), ('ControlMask', w.ULONG), ('StateMask', w.ULONG)]
+    k = ctypes.WinDLL('kernel32')
+    k.GetCurrentProcess.restype = w.HANDLE
+    k.SetPriorityClass.argtypes = [w.HANDLE, w.DWORD]
+    me = k.GetCurrentProcess()
+    k.SetPriorityClass(me, 0x4000)                          # below normal: whatever you do on the PC goes first
     try:
-        if sys.platform == 'win32':
-            import ctypes
-            k = ctypes.windll.kernel32
-            k.GetCurrentProcess.restype = ctypes.c_void_p
-            k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x4000)
-        else:
-            os.nice(5)
-    except Exception:
+        k.SetProcessInformation.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+        full = Throttling(1, 1, 0)
+        k.SetProcessInformation(me, 4, ctypes.byref(full), ctypes.sizeof(full))
+    except AttributeError:                                  # Windows before 8
         pass
+    k.SetThreadExecutionState.argtypes = [w.DWORD]
+    k.SetThreadExecutionState(0x80000001)                   # stay awake until this process ends; the screen may still turn off
+
+
+def on_battery():
+    if sys.platform != 'win32':
+        return False
+    import ctypes
+    b = (ctypes.c_ubyte * 12)()
+    return bool(ctypes.WinDLL('kernel32').GetSystemPowerStatus(ctypes.byref(b))) and b[0] == 0
+
+
+class Clock:
+    """notes in log.txt how long every stage takes, so a slow computer can be understood"""
+
+    def __init__(self):
+        self.t, self.stage = time.time(), None
+
+    def __call__(self, stage):
+        if stage != self.stage:
+            now = time.time()
+            if self.stage:
+                print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {self.stage}: {(now - self.t) / 60:.1f} minutes{', on battery' if on_battery() else ''}",
+                      file=sys.stderr, flush=True)
+            self.t, self.stage = now, stage
+
+
+clock = Clock()
 
 
 def main():
@@ -38,7 +82,7 @@ def main():
     p.add_argument('--samples', action='append', default=[], help='a folder with your own samples to compare with')
     p.add_argument('--device', default=None, choices=[None, 'cpu', 'cuda'])
     a = p.parse_args()
-    gentle()
+    settle_in()
     t0 = time.time()
     try:
         run(a, t0)
@@ -100,17 +144,21 @@ def run(a, t0):
 
     def tell(f, text, left=None):                           # (A is looked up each time, because it can change below)
         say(step=text, done=round(0.01 + 0.98 * A * f, 4), left=None if left is None else round(left / A * (1 - A * f) / max(1 - f, 0.05) if f < 0.95 else left + 30))
+    work = os.path.join(data, 'work')
+    layers.forget_old_pieces(work)
     try:
-        L = layers.split(mix, models, tell, quick=a.quick, device=dev)
+        L = layers.split(mix, models, tell, quick=a.quick, device=dev, keep=work)
     except Exception:
         if dev != 'cuda':
             raise
         traceback.print_exc()                               # the card is too small, too old or too new: the processor can do it too
         A, B, C, dname = 0.80, 0.14, 0.06, 'processor'
         say(step='The graphics card could not do it, so the processor takes over', done=0.01)
-        L = layers.split(mix, models, tell, quick=a.quick, device='cpu')
+        L = layers.split(mix, models, tell, quick=a.quick, device='cpu', keep=work)
+    pieces = L.pop('pieces')
     build(mix, L, folder, dict(title=title, artist=artist, source=os.path.abspath(a.song), quick=a.quick, device=dname), library.FOLDER,
           a.samples, t0, A, B, C)
+    shutil.rmtree(pieces, ignore_errors=True)
 
 
 def build(mix, L, folder, about, lib, own, t0, A=0.8, B=0.14, C=0.06):

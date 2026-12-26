@@ -10,6 +10,6 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then
     echo "built pw.dll"
 fi
 if [ "$(uname -s)" = Linux ] && command -v gcc >/dev/null; then
-    gcc -O2 -w -shared -fPIC -o $out/libpw.so pw.c -lm -lpthread -ldl
+    gcc -O2 -w -shared -fPIC -s -o $out/libpw.so pw.c -lm -lpthread -ldl
     echo "built libpw.so"
 fi

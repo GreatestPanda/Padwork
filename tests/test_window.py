@@ -16,6 +16,7 @@ os.makedirs(os.environ['PADWORK_HOME'])
 sys.path.insert(0, ROOT)
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 from padwork import app as A, look, pc  # noqa: E402
 
@@ -156,28 +157,93 @@ class Window(unittest.TestCase):
     def test_a_launchpad_that_is_not_heard(self):
         """the lights work but no press arrives: the window has to say so, and say what helps"""
         w = self.w
-        real, find = w.engine.L, pc.makers_driver
-
-        class Deaf:
-            def __getattr__(self, name):
-                return (lambda e: 2) if name in ('pw_midi_check', 'pw_midi_open') else getattr(real, name)
-        w.engine.L = Deaf()
+        w.engine._over.set()                                # from here on the test plays the part of the engine
+        w.engine._watch.join()
+        app.processEvents()
+        find, platform = pc.makers_driver, sys.platform
+        say = lambda *states: [w._launchpad(r, f'try {i}', '') for i, r in enumerate(states)] and w.pad_note.text()
+        self.assertIn('No Launchpad found', say(0))
+        self.assertIn('checking the connection', say(2))
+        self.assertIn('connected', say(1))
+        self.assertIn('went quiet', say(2))
+        self.assertIn('connected', say(1))
+        self.assertNotIn('no presses arrive', say(2, 2, 2, 2))
+        self.assertIn('no presses arrive', say(2))
         try:
-            w.slow()
-            self.assertIn('Press any pad', w.pad_note.text())
-            for _ in range(4):
-                w.slow()
-            self.assertIn('no presses arrive', w.pad_note.text())
+            sys.platform = 'win32'
             pc.makers_driver = lambda: dict(maker='Novation', version='1.2')
             w.pad_note.linkActivated.emit('help')
             pc.makers_driver = lambda: None
             w.pad_note.linkActivated.emit('help')
         finally:
-            w.engine.L, pc.makers_driver = real, find
-        self.assertIn('Uninstall Novation USB Midi', self.said[0])
-        self.assertIn('restart the PC', self.said[1])
-        w.slow()
-        self.assertNotIn('no presses arrive', w.pad_note.text())
+            pc.makers_driver, sys.platform = find, platform
+        for t in self.said:
+            self.assertIn('Unplug the Launchpad and plug it back in', t)
+            self.assertIn('restart the PC', t)
+        self.assertIn('uninstall Novation USB Midi', self.said[0])
+        self.assertNotIn('Novation', self.said[1])
+        self.assertIn('connected', say(2, 1))
+
+    def test_fingers(self):
+        """three fingers on three pads, one of them slides on, and a tap on a round button"""
+        w, dev, did = self.w, QTest.createTouchDevice(), []
+        w.pads.pressed.connect(lambda i: did.append(('down', i)))
+        w.pads.released.connect(lambda i: did.append(('up', i)))
+        w.pads.button.connect(lambda i: did.append(('round', i)))
+        at = lambda i: w.pads.pad_rect(i).center().toPoint()
+        a, b, c = [i for i in range(64) if w.pads.items[i]][:3]
+        d = next(i for i in range(64) if w.pads.items[i] and i not in (a, b, c))
+        QTest.touchEvent(w.pads, dev).press(1, at(a), w.pads).press(2, at(b), w.pads).commit()
+        QTest.touchEvent(w.pads, dev).stationary(1).stationary(2).press(3, at(c), w.pads).commit()
+        self.assertEqual(did, [('down', a), ('down', b), ('down', c)])
+        QTest.touchEvent(w.pads, dev).stationary(1).move(2, at(d), w.pads).stationary(3).commit()
+        self.assertEqual(did[3:], [('up', b), ('down', d)])
+        QTest.touchEvent(w.pads, dev).release(1, at(a), w.pads).release(2, at(d), w.pads).release(3, at(c), w.pads).commit()
+        self.assertEqual(sorted(did[5:]), sorted([('up', a), ('up', d), ('up', c)]))
+        self.assertFalse(w.pads.down)
+        w.move(-300, 0)                                     # the screen of the test is only 800 wide, and touches end at its edge
+        run(.1)
+        play = w.pads.round_rect(8).center().toPoint()
+        QTest.touchEvent(w.pads, dev).press(4, play, w.pads).commit()
+        QTest.touchEvent(w.pads, dev).release(4, play, w.pads).commit()
+        run(.2)
+        self.assertEqual(did[-1], ('round', 8))
+        self.assertTrue(self.state()['playing'])
+
+    def test_big_view(self):
+        """the view for a Steam Deck: everything on its screen, and back again"""
+        w = self.w
+        w.set_big(True)
+        self.assertTrue(w.isFullScreen())
+        w.showNormal()                                      # the screen of the test is smaller than a Deck's
+        w.resize(1280, 800)
+        run(.3)
+        self.assertGreater(w.pads.pad_rect(0).width(), 60, 'pads wide enough for a finger')
+        for b in (w.play_b, w.again_b, w.speed_s, w.big_b, w.quit_b, w.list, w.seg, w.pad_note):
+            self.assertTrue(b.isVisible())
+            r = b.rect().translated(b.mapTo(w, b.rect().topLeft()))
+            self.assertTrue(w.rect().contains(r), b)
+        for b in (w.strip, w.rec_b, w.add_b, w.right):
+            self.assertFalse(b.isVisible())
+        w.toggle_play()
+        run(.5)
+        self.assertGreater(self.state()['pos'], .2)
+        w.set_big(False)
+        self.assertFalse(w.isFullScreen())
+        self.assertTrue(w.isMaximized(), 'the screen is too small for the normal view')
+        w.showNormal()
+        w.resize(1330, 900)
+        run(.3)
+        for b in (w.strip, w.rec_b, w.add_b, w.right, w.play_b, w.seg):
+            self.assertTrue(b.isVisible())
+        self.assertFalse(w.quit_b.isVisible())
+
+    def test_a_board_copied_in_by_hand(self):
+        w = self.w
+        n = len(w.boards)
+        shutil.copytree(os.path.join(BOARDS, 'Demo groove'), os.path.join(BOARDS, 'From another computer'))
+        run(2.6)
+        self.assertEqual(len(w.boards), n + 1)
 
 
 def tearDownModule():

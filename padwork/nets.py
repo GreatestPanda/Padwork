@@ -27,7 +27,7 @@ class RMSNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        return F.normalize(x, dim=-1) * self.scale * self.gamma
+        return x / torch.linalg.vector_norm(x, dim=-1, keepdim=True).clamp_min(1e-12) * (self.gamma * self.scale)
 
 
 class Attention(nn.Module):
@@ -55,6 +55,8 @@ def _as(p, like):
 
 
 def _rotate(x, cos, sin):
+    if x.device.type == 'cpu' and x.dtype == torch.float32:  # the same in one step
+        return torch.view_as_real(torch.view_as_complex(x.unflatten(-1, (-1, 2))) * torch.complex(cos, sin)).flatten(-2)
     a, b = x[..., 0::2], x[..., 1::2]
     return torch.stack((a * cos - b * sin, b * cos + a * sin), -1).flatten(-2)
 

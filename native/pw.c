@@ -20,13 +20,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef _WIN32
 #include <windows.h>
 #include <mmsystem.h>
 #define API __declspec(dllexport)
 #else
+#include <alsa/asoundlib.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <poll.h>
 #include <pthread.h>
-#include <time.h>
+#include <semaphore.h>
 #define API __attribute__((visibility("default")))
 #endif
 
@@ -70,14 +75,17 @@ typedef struct Engine {
     float *cap; atomic_uint capw, capr; int cap_on;         /* what is heard, handed over for saving */
     ma_context ctx; ma_device dev; int have_ctx, have_dev; char devname[256];
     atomic_int quit; int thread_on;
+    /* the Launchpad */
+    atomic_int midi_ok, relay, ask, shorts, longs, replies; int force; uint8_t sysex[400]; char note[1200];
+    int seen, played, asked, tries, heard_since; int64_t checked;   /* watching the connection, see pw_midi_check */
 #ifdef _WIN32
-    HMIDIIN hin; HMIDIOUT hout; HANDLE wake, thread; MIDIHDR hdr; uint8_t sysex[400];
+    HMIDIIN hin; HMIDIOUT hout; HANDLE wake, thread; MIDIHDR hdr;
     struct InBuf { MIDIHDR h; uint8_t d[256]; } *inbuf;
-    atomic_int in_closing, in_cb, answered, ask, shorts, longs; int in_turn, asked, reopened; char note[1200];
+    atomic_int in_closing, in_cb; SRWLOCK out_lock;
 #else
-    pthread_t thread;
+    snd_seq_t *seq_in, *seq_out, *seq_look; int port_in, port_out, dev_client, dev_port, listening;
+    pthread_t thread, listener; sem_t wake; atomic_int hush; pthread_mutex_t out_lock;
 #endif
-    atomic_int midi_ok, midi_err, relay; int force;
 } Engine;
 
 static void lock(Engine *e) { while (atomic_flag_test_and_set_explicit(&e->lock, memory_order_acquire)) { } }
@@ -329,9 +337,7 @@ API void pw_midi_in(Engine *e, int st, int d1, int d2);
 
 /* ------------------------------------------------------------------ lights */
 
-#ifdef _WIN32
 static int led_note(int i) { return i < 64 ? (8 - i / 8) * 10 + i % 8 + 1 : i < 72 ? 104 + i - 64 : (8 - (i - 72)) * 10 + 9; }
-#endif
 
 static void paint(Engine *e, float dt) {
     float hint[PADS]; int now[PADS];
@@ -368,13 +374,23 @@ static void paint(Engine *e, float dt) {
     unlock(e);
 }
 
+#define BOARD "Launchpad MK2"
 #ifdef _WIN32
-static void send_sysex(Engine *e, int len) {
-    e->hdr.dwBufferLength = e->hdr.dwBytesRecorded = len; e->hdr.dwFlags = 0; e->hdr.lpData = (LPSTR)e->sysex;
-    if (midiOutPrepareHeader(e->hout, &e->hdr, sizeof e->hdr) != MMSYSERR_NOERROR) { atomic_store(&e->midi_ok, 0); return; }
-    if (midiOutLongMsg(e->hout, &e->hdr, sizeof e->hdr) != MMSYSERR_NOERROR) { atomic_store(&e->midi_ok, 0); midiOutUnprepareHeader(e->hout, &e->hdr, sizeof e->hdr); return; }
-    for (int i = 0; i < 200 && !(e->hdr.dwFlags & MHDR_DONE); i++) Sleep(1);
-    midiOutUnprepareHeader(e->hout, &e->hdr, sizeof e->hdr);
+#define OUT_LOCK(e) AcquireSRWLockExclusive(&(e)->out_lock)
+#define OUT_UNLOCK(e) ReleaseSRWLockExclusive(&(e)->out_lock)
+#define OUT_TRY(e) TryAcquireSRWLockExclusive(&(e)->out_lock)
+#else
+#define OUT_LOCK(e) pthread_mutex_lock(&(e)->out_lock)
+#define OUT_UNLOCK(e) pthread_mutex_unlock(&(e)->out_lock)
+#define OUT_TRY(e) !pthread_mutex_trylock(&(e)->out_lock)
+#endif
+static void send_sysex(Engine *e, int len);
+static void wake(Engine *e) {
+#ifdef _WIN32
+    SetEvent(e->wake);
+#else
+    sem_post(&e->wake);
+#endif
 }
 static void send_layout(Engine *e) { /* Session layout: pads are notes 11-88 */
     static const uint8_t layout[9] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x18, 0x22, 0x00, 0xF7};
@@ -395,20 +411,68 @@ static void send_leds(Engine *e) {
     e->force = 0;
     if (k) { e->sysex[n++] = 0xF7; send_sysex(e, n); }
 }
+/* the lights: repainted about 35 times a second, and at once when a pad is pressed */
+#ifdef _WIN32
+static DWORD WINAPI light_thread(LPVOID u)
+#else
+static void *light_thread(void *u)
+#endif
+{
+    Engine *e = u; double last = now_s();
+    while (!atomic_load(&e->quit)) {
+#ifdef _WIN32
+        WaitForSingleObject(e->wake, 22);
+#else
+        struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 22000000;
+        if (ts.tv_nsec >= 1000000000) { ts.tv_nsec -= 1000000000; ts.tv_sec++; }
+        while (sem_timedwait(&e->wake, &ts) == 0) { if (sem_trywait(&e->wake)) break; } /* several presses are one repaint */
+#endif
+        double t = now_s(); paint(e, (float)(t - last)); last = t;
+        if (OUT_TRY(e)) { if (atomic_load(&e->midi_ok)) send_leds(e); OUT_UNLOCK(e); } /* else the connection is being made */
+#ifdef _WIN32
+        Sleep(6);
+#else
+        ts = (struct timespec){0, 6000000}; nanosleep(&ts, NULL);
+#endif
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ the connection to the Launchpad */
+
+static void heard(Engine *e, int st, int d1, int d2) {
+    atomic_fetch_add(&e->shorts, 1);
+    pw_midi_in(e, st, d1, d2); wake(e);
+}
+static void heard_long(Engine *e, const uint8_t *d, int n) {
+    atomic_fetch_add(&e->longs, 1);
+    if (n >= 9 && d[0] == 0xF0 && d[1] == 0x7E && d[3] == 0x06 && d[4] == 0x02) atomic_fetch_add(&e->replies, 1); /* the answer to "who are you?" */
+}
+static void say(Engine *e, const char *fmt, ...) {
+    size_t n = strlen(e->note); va_list a; va_start(a, fmt);
+    if (n < sizeof e->note - 1) vsnprintf(e->note + n, sizeof e->note - n, fmt, a);
+    va_end(a);
+}
+
+#ifdef _WIN32
+static void send_sysex(Engine *e, int len) {
+    e->hdr.dwBufferLength = e->hdr.dwBytesRecorded = len; e->hdr.dwFlags = 0; e->hdr.lpData = (LPSTR)e->sysex;
+    if (midiOutPrepareHeader(e->hout, &e->hdr, sizeof e->hdr) != MMSYSERR_NOERROR) { atomic_store(&e->midi_ok, 0); return; }
+    if (midiOutLongMsg(e->hout, &e->hdr, sizeof e->hdr) != MMSYSERR_NOERROR) { atomic_store(&e->midi_ok, 0); midiOutUnprepareHeader(e->hout, &e->hdr, sizeof e->hdr); return; }
+    for (int i = 0; i < 200 && !(e->hdr.dwFlags & MHDR_DONE); i++) Sleep(1);
+    midiOutUnprepareHeader(e->hout, &e->hdr, sizeof e->hdr);
+}
 static void CALLBACK on_midi(HMIDIIN h, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2) {
     Engine *e = (Engine *)user; (void)p2;
     if (msg != MIM_DATA && msg != MIM_LONGDATA && msg != MIM_LONGERROR) return;
     atomic_fetch_add(&e->in_cb, 1);
     if (msg == MIM_DATA) {
-        atomic_fetch_add(&e->shorts, 1); atomic_store(&e->answered, 1);
-        pw_midi_in(e, (int)(p1 & 255), (int)((p1 >> 8) & 127), (int)((p1 >> 16) & 127));
-        SetEvent(e->wake);
+        heard(e, (int)(p1 & 255), (int)((p1 >> 8) & 127), (int)((p1 >> 16) & 127));
     } else if (!atomic_load(&e->in_closing)) {
         /* A long message uses up one buffer, which has to be handed back. Without any, early versions of the
            new Windows 11 MIDI system stop delivering everything from this device, presses included. */
-        MIDIHDR *b = (MIDIHDR *)p1; const uint8_t *d = (const uint8_t *)b->lpData;
-        atomic_fetch_add(&e->longs, 1);
-        if (msg == MIM_LONGDATA && b->dwBytesRecorded >= 9 && d[0] == 0xF0 && d[1] == 0x7E && d[3] == 0x06 && d[4] == 0x02) atomic_store(&e->answered, 1);
+        MIDIHDR *b = (MIDIHDR *)p1;
+        if (msg == MIM_LONGDATA) heard_long(e, (const uint8_t *)b->lpData, (int)b->dwBytesRecorded);
         b->dwBytesRecorded = 0;
         midiInAddBuffer(h, b, sizeof *b);
     }
@@ -428,22 +492,16 @@ static int close_in(Engine *e) {
     e->inbuf = NULL; e->hin = NULL;
     return r == MMSYSERR_NOERROR;
 }
-static void say(Engine *e, const char *fmt, ...) {
-    size_t n = strlen(e->note); va_list a; va_start(a, fmt);
-    if (n < sizeof e->note - 1) vsnprintf(e->note + n, sizeof e->note - n, fmt, a);
-    va_end(a);
-}
-static int is_ours(const wchar_t *name) { return wcsstr(name, L"Launchpad MK2") != NULL; }
-/* opens the which-th input called Launchpad MK2 (counting round and round, normally there is one) */
-static MMRESULT open_in(Engine *e, int which) {
+static int is_ours(const wchar_t *name) { return wcsstr(name, L"" BOARD) != NULL; }
+static MMRESULT open_in(Engine *e) {
     int ids[8], n = 0; MIDIINCAPSW c;
     for (UINT i = 0; i < midiInGetNumDevs(); i++) if (!midiInGetDevCapsW(i, &c, sizeof c)) {
         say(e, "in %u \"%ls\"; ", i, c.szPname);
         if (n < 8 && is_ours(c.szPname)) ids[n++] = (int)i;
     }
     if (!n) return MMSYSERR_NODRIVER;
-    int id = ids[which % n];
-    atomic_store(&e->in_closing, 0); atomic_store(&e->answered, 0);
+    int id = ids[e->tries % n]; /* normally there is one; if there are more, they take turns */
+    atomic_store(&e->in_closing, 0);
     MMRESULT r = midiInOpen(&e->hin, id, (DWORD_PTR)on_midi, (DWORD_PTR)e, CALLBACK_FUNCTION);
     if (r) { e->hin = NULL; say(e, "opening in %d failed (%u); ", id, r); return r; }
     int ready = 0; /* the buffers have to be there before the input starts */
@@ -458,24 +516,75 @@ static MMRESULT open_in(Engine *e, int which) {
     if (r) close_in(e);
     return r;
 }
-static DWORD WINAPI light_thread(LPVOID u) {
-    Engine *e = u; double last = now_s();
-    while (!atomic_load(&e->quit)) {
-        WaitForSingleObject(e->wake, 22);
-        double t = now_s(); paint(e, (float)(t - last)); last = t;
-        if (atomic_load(&e->midi_ok)) send_leds(e);
-        Sleep(6);
-    }
-    return 0;
-}
 #else
-static void *light_thread(void *u) {
-    Engine *e = u; double last = now_s();
-    while (!atomic_load(&e->quit)) {
-        struct timespec ts = {0, 22000000}; nanosleep(&ts, NULL);
-        double t = now_s(); paint(e, (float)(t - last)); last = t;
+/* Linux: the ALSA sequencer. It is looked up when the program runs, so the engine also loads where there is none. */
+#define CALLS(X) X(snd_seq_open) X(snd_seq_close) X(snd_seq_set_client_name) X(snd_seq_create_simple_port) X(snd_seq_connect_from) X(snd_seq_connect_to) \
+    X(snd_seq_event_input) X(snd_seq_event_input_pending) X(snd_seq_event_output_direct) X(snd_seq_poll_descriptors) \
+    X(snd_seq_client_info_malloc) X(snd_seq_client_info_free) X(snd_seq_client_info_set_client) X(snd_seq_client_info_get_client) X(snd_seq_client_info_get_name) \
+    X(snd_seq_query_next_client) X(snd_seq_port_info_malloc) X(snd_seq_port_info_free) X(snd_seq_port_info_set_client) X(snd_seq_port_info_set_port) \
+    X(snd_seq_port_info_get_port) X(snd_seq_port_info_get_name) X(snd_seq_port_info_get_capability) X(snd_seq_query_next_port) X(snd_lib_error_set_handler)
+#define FIELD(n) __typeof__(n) *n;
+static struct { CALLS(FIELD) } A;
+static void quiet_alsa(const char *file, int line, const char *function, int err, const char *fmt, ...) { }
+static int alsa(void) {
+    static int state; /* 0 = not looked yet, 1 = there, -1 = missing */
+    if (!state) {
+        void *h = dlopen("libasound.so.2", RTLD_NOW); state = h ? 1 : -1;
+#define FIND(n) if (h && !(A.n = (__typeof__(n) *)dlsym(h, #n))) state = -1;
+        CALLS(FIND)
+        if (state > 0) A.snd_lib_error_set_handler(quiet_alsa); /* what goes wrong is told in the window instead */
+    }
+    return state > 0;
+}
+static void send_sysex(Engine *e, int len) {
+    snd_seq_event_t ev; snd_seq_ev_clear(&ev);
+    snd_seq_ev_set_source(&ev, e->port_out); snd_seq_ev_set_subs(&ev); snd_seq_ev_set_direct(&ev); snd_seq_ev_set_sysex(&ev, len, e->sysex);
+    int r = A.snd_seq_event_output_direct(e->seq_out, &ev);
+    if (r < 0 && r != -EAGAIN) atomic_store(&e->midi_ok, 0);
+}
+/* finds the port of the Launchpad: 1 = found */
+static int find_board(Engine *e, int *client, int *port, int tell) {
+    snd_seq_client_info_t *c; snd_seq_port_info_t *p; int found = 0;
+    const char *want = getenv("PADWORK_BOARD"); if (!want || !*want) want = BOARD; /* another name is only used for testing */
+    unsigned rd = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ, wr = SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE;
+    if (A.snd_seq_client_info_malloc(&c) < 0) return 0;
+    if (A.snd_seq_port_info_malloc(&p) < 0) { A.snd_seq_client_info_free(c); return 0; }
+    A.snd_seq_client_info_set_client(c, -1);
+    while (A.snd_seq_query_next_client(e->seq_look, c) >= 0) {
+        int id = A.snd_seq_client_info_get_client(c); const char *name = A.snd_seq_client_info_get_name(c);
+        A.snd_seq_port_info_set_client(p, id); A.snd_seq_port_info_set_port(p, -1);
+        while (A.snd_seq_query_next_port(e->seq_look, p) >= 0) {
+            unsigned cap = A.snd_seq_port_info_get_capability(p); int n = A.snd_seq_port_info_get_port(p); const char *pn = A.snd_seq_port_info_get_name(p);
+            if ((cap & rd) != rd || (cap & wr) != wr) continue;
+            if (tell) say(e, "%d:%d \"%s\" \"%s\"; ", id, n, name, pn);
+            if (!found && (strstr(name, want) || strstr(pn, want))) { found = 1; *client = id; *port = n; }
+        }
+    }
+    A.snd_seq_port_info_free(p); A.snd_seq_client_info_free(c);
+    return found;
+}
+static void *listen_thread(void *u) {
+    Engine *e = u; struct pollfd p[4]; int n = A.snd_seq_poll_descriptors(e->seq_in, p, 4, POLLIN);
+    while (!atomic_load(&e->hush)) {
+        if (poll(p, n, 100) <= 0) continue;
+        do {
+            snd_seq_event_t *v = NULL; int r = A.snd_seq_event_input(e->seq_in, &v);
+            if (r == -ENOSPC) continue; /* some were lost, but there are more */
+            if (r < 0 || !v) break;
+            if (v->type == SND_SEQ_EVENT_NOTEON) heard(e, 0x90 | (v->data.note.channel & 15), v->data.note.note, v->data.note.velocity);
+            else if (v->type == SND_SEQ_EVENT_NOTEOFF) heard(e, 0x80 | (v->data.note.channel & 15), v->data.note.note, 0);
+            else if (v->type == SND_SEQ_EVENT_CONTROLLER) heard(e, 0xB0 | (v->data.control.channel & 15), (int)v->data.control.param & 127, v->data.control.value & 127);
+            else if (v->type == SND_SEQ_EVENT_SYSEX) heard_long(e, v->data.ext.ptr, (int)v->data.ext.len);
+            else if ((v->type == SND_SEQ_EVENT_CLIENT_EXIT || v->type == SND_SEQ_EVENT_PORT_EXIT) && v->data.addr.client == e->dev_client) atomic_store(&e->midi_ok, 0);
+        } while (A.snd_seq_event_input_pending(e->seq_in, 0) > 0);
     }
     return NULL;
+}
+static int close_in(Engine *e) {
+    atomic_store(&e->midi_ok, 0);
+    if (e->listening) { atomic_store(&e->hush, 1); pthread_join(e->listener, NULL); e->listening = 0; }
+    if (e->seq_in) { A.snd_seq_close(e->seq_in); e->seq_in = NULL; }
+    return 1;
 }
 #endif
 
@@ -500,6 +609,9 @@ API void pw_midi_in(Engine *e, int st, int d1, int d2) {
 
 API Engine *pw_new(int rate) {
     Engine *e = calloc(1, sizeof *e);
+#ifndef _WIN32
+    pthread_mutex_init(&e->out_lock, NULL);
+#endif
     e->rate = rate; e->speed = 1; e->master = 0.9f; e->lim = 1; e->idle = 0.16f;
     atomic_flag_clear(&e->lock);
     for (int i = 0; i < LAYERS; i++) { e->autoplay[i] = 1; e->lgain[i] = 1; }
@@ -544,87 +656,142 @@ API void pw_lights_start(Engine *e) {
     e->thread = CreateThread(NULL, 0, light_thread, e, 0, NULL);
     SetThreadPriority(e->thread, THREAD_PRIORITY_ABOVE_NORMAL);
 #else
+    sem_init(&e->wake, 0, 0);
     pthread_create(&e->thread, NULL, light_thread, e);
 #endif
 }
 
-/* 1 = connected, 2 = the lights work but nothing has been heard from it yet, 0 = not plugged in,
-   -1 = another program is using it, -2 = other error */
-API int pw_midi_open(Engine *e) {
 #ifdef _WIN32
-    if (atomic_load(&e->midi_ok)) return atomic_load(&e->answered) ? 1 : 2;
-    close_in(e);
-    if (e->hout) { midiOutReset(e->hout); midiOutClose(e->hout); e->hout = NULL; }
+static int still_there(Engine *e) {
+    MIDIOUTCAPSW c;
+    for (UINT i = 0; i < midiOutGetNumDevs(); i++) if (!midiOutGetDevCapsW(i, &c, sizeof c) && is_ours(c.szPname)) return 1;
+    return 0;
+}
+static int open_ports(Engine *e) {
     int out = -1; MIDIOUTCAPSW oc;
-    e->note[0] = 0; e->in_turn = e->asked = e->reopened = 0;
     for (UINT i = 0; i < midiOutGetNumDevs(); i++) if (!midiOutGetDevCapsW(i, &oc, sizeof oc)) {
         say(e, "out %u \"%ls\"; ", i, oc.szPname);
         if (out < 0 && is_ours(oc.szPname)) out = (int)i;
     }
     if (out < 0) return 0;
-    MMRESULT r = open_in(e, 0);
+    MMRESULT r = open_in(e);
     if (r) return r == MMSYSERR_NODRIVER ? 0 : r == MMSYSERR_ALLOCATED ? -1 : -2;
     r = midiOutOpen(&e->hout, out, 0, 0, CALLBACK_NULL);
     say(e, "using out %d (%u)", out, r);
     if (r) { close_in(e); e->hout = NULL; return r == MMSYSERR_ALLOCATED ? -1 : -2; }
-    send_layout(e);
-    atomic_store(&e->ask, 5); /* a few rounds of the light thread later: Windows can drop an answer that comes right after the start */
-    atomic_store(&e->midi_ok, 1);
-    return 2;
-#else
-    return atomic_load(&e->midi_ok);
-#endif
+    return 1;
 }
-API int pw_midi_ok(Engine *e) { return atomic_load(&e->midi_ok); }
-/* Called every two seconds: is the Launchpad still there, and has anything been heard from it? Returns the same numbers
-   as pw_midi_open. An input that stays silent is closed and opened again a few times, because that can wake it up. */
-API int pw_midi_check(Engine *e) {
-#ifdef _WIN32
-    if (!atomic_load(&e->midi_ok)) return 0;
-    MIDIOUTCAPSW oc; int found = 0;
-    for (UINT i = 0; i < midiOutGetNumDevs(); i++) if (!midiOutGetDevCapsW(i, &oc, sizeof oc) && is_ours(oc.szPname)) found = 1;
-    if (!found) { atomic_store(&e->midi_ok, 0); return 0; }
-    if (atomic_load(&e->answered)) return 1;
-    if (e->reopened < 6 && ++e->asked >= 2) {
-        e->asked = 0; e->reopened++; e->note[0] = 0;
-        say(e, "no answer, try %d; ", e->reopened + 1);
-        close_in(e);
-        if (open_in(e, ++e->in_turn)) return 2;
-    }
-    atomic_store(&e->ask, 1);
-    SetEvent(e->wake);
-    return 2;
+static void close_out(Engine *e) {
+    if (!e->hout) return;
+    if (midiOutClose(e->hout)) { midiOutReset(e->hout); midiOutClose(e->hout); } /* it refuses while something is still waiting to be sent */
+    e->hout = NULL;
+}
 #else
-    return atomic_load(&e->midi_ok);
+static int still_there(Engine *e) { int c, p; return find_board(e, &c, &p, 0) && c == e->dev_client && p == e->dev_port; }
+static int open_ports(Engine *e) {
+    if (!alsa()) { say(e, "no ALSA"); return 0; }
+    if (!e->seq_look) {
+        int r = A.snd_seq_open(&e->seq_look, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK);
+        if (r < 0) { e->seq_look = NULL; say(e, "the ALSA sequencer does not open (%d)", r); return 0; }
+        A.snd_seq_set_client_name(e->seq_look, "Padwork search");
+    }
+    if (!find_board(e, &e->dev_client, &e->dev_port, 1)) return 0;
+    if (!e->seq_out) { /* a connection of its own for each direction, so the two threads never meet */
+        if (A.snd_seq_open(&e->seq_out, "default", SND_SEQ_OPEN_OUTPUT, 0) < 0) { e->seq_out = NULL; return -2; }
+        A.snd_seq_set_client_name(e->seq_out, "Padwork lights");
+        e->port_out = A.snd_seq_create_simple_port(e->seq_out, "lights", SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ, SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
+    }
+    if (A.snd_seq_open(&e->seq_in, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK) < 0) { e->seq_in = NULL; return -2; }
+    A.snd_seq_set_client_name(e->seq_in, "Padwork pads");
+    e->port_in = A.snd_seq_create_simple_port(e->seq_in, "pads", SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE, SND_SEQ_PORT_TYPE_MIDI_GENERIC | SND_SEQ_PORT_TYPE_APPLICATION);
+    int in = A.snd_seq_connect_from(e->seq_in, e->port_in, e->dev_client, e->dev_port);
+    A.snd_seq_connect_from(e->seq_in, e->port_in, SND_SEQ_CLIENT_SYSTEM, SND_SEQ_PORT_SYSTEM_ANNOUNCE); /* tells when something is unplugged */
+    int out = A.snd_seq_connect_to(e->seq_out, e->port_out, e->dev_client, e->dev_port);
+    say(e, "using %d:%d, in %d, out %d", e->dev_client, e->dev_port, in, out);
+    if (in < 0 || (out < 0 && out != -EBUSY)) { close_in(e); return in == -EBUSY || out == -EBUSY ? -1 : -2; }
+    atomic_store(&e->hush, 0);
+    if (pthread_create(&e->listener, NULL, listen_thread, e)) { close_in(e); return -2; }
+    e->listening = 1;
+    return 1;
+}
+static void close_out(Engine *e) { if (e->seq_out) { A.snd_seq_close(e->seq_out); e->seq_out = NULL; } }
 #endif
+
+/* Connects to the Launchpad, or connects again. 1 = connected, 2 = the lights work but nothing has been heard yet,
+   0 = not plugged in, -1 = another program is using it, -2 = other error */
+static int connect_board(Engine *e, const char *why) {
+    OUT_LOCK(e);
+    close_in(e); close_out(e);
+    if (!e->tries || strlen(e->note) > 700) e->note[0] = 0;
+    if (e->tries) {
+        say(e, " | %s, try %d: ", why, e->tries);
+#ifdef _WIN32
+        Sleep(60); /* time for Windows to let go */
+#else
+        nanosleep(&(struct timespec){0, 60000000}, NULL);
+#endif
+    }
+    int r = open_ports(e);
+    e->seen = atomic_load(&e->shorts) + atomic_load(&e->longs); e->asked = 1; e->heard_since = 0;
+    if (r > 0) {
+        send_layout(e);
+        atomic_store(&e->ask, 5); /* a few rounds of the light thread later: Windows can drop an answer that comes right after the start */
+        atomic_store(&e->midi_ok, 1);
+        r = 2;
+    }
+    OUT_UNLOCK(e);
+    return r;
+}
+API int pw_midi_open(Engine *e) { return atomic_load(&e->midi_ok) ? e->heard_since ? 1 : 2 : connect_board(e, "failed"); }
+API int pw_midi_ok(Engine *e) { return atomic_load(&e->midi_ok); }
+/* Called about every two seconds. Is the Launchpad still there, and can it still be heard? Windows 11 can stop passing on what a
+   device sends while the lights go on working, for example when the PC or the USB port has slept: either its reader has given
+   up, or its time stamps are off and it takes every press for an old one. So the Launchpad is asked "who are you?" while no pad
+   is played. When two questions stay without an answer, or the PC has just slept, everything is closed and opened again. It has
+   to be both directions: Windows shares one connection to the device between them and only starts afresh when both are closed. */
+API int pw_midi_check(Engine *e) {
+    int64_t t = (int64_t)time(NULL); int slept = e->checked && t - e->checked > 10;
+    e->checked = t;
+    if (!atomic_load(&e->midi_ok)) return 0;
+    if (!still_there(e)) { atomic_store(&e->midi_ok, 0); e->tries = 0; return 0; }
+    int shorts = atomic_load(&e->shorts), n = shorts + atomic_load(&e->longs), playing = shorts != e->played;
+    e->played = shorts;
+    if (n != e->seen) { e->seen = n; e->heard_since = 1; e->asked = e->tries = 0; }
+    /* one that sends presses but has never answered the question is left in peace */
+    int answers = atomic_load(&e->replies) || !e->heard_since;
+    if (slept || (answers && e->asked >= (e->tries < 6 ? 2 : 15))) {
+        e->tries++;
+        atomic_store(&e->midi_ok, 0);
+        return connect_board(e, slept ? "after sleep" : "silent");
+    }
+    if (!playing) { e->asked++; atomic_store(&e->ask, 1); wake(e); }
+    return e->heard_since ? 1 : 2;
 }
 /* for the log: which ports there are, which ones are used, and what has come in */
-API const char *pw_midi_note(Engine *e, int *shorts, int *longs, int *answered) {
-#ifdef _WIN32
-    *shorts = atomic_load(&e->shorts); *longs = atomic_load(&e->longs); *answered = atomic_load(&e->answered);
+API const char *pw_midi_note(Engine *e, int *shorts, int *longs, int *replies) {
+    *shorts = atomic_load(&e->shorts); *longs = atomic_load(&e->longs); *replies = atomic_load(&e->replies);
     return e->note;
-#else
-    *shorts = *longs = *answered = 0; return "";
-#endif
 }
 
 API void pw_free(Engine *e) {
+    static const uint8_t off[9] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x18, 0x0E, 0x00, 0xF7}; /* all lights out */
     if (e->thread_on) {
-        atomic_store(&e->quit, 1);
+        atomic_store(&e->quit, 1); wake(e);
 #ifdef _WIN32
-        SetEvent(e->wake); WaitForSingleObject(e->thread, 1000); CloseHandle(e->thread); CloseHandle(e->wake);
+        WaitForSingleObject(e->thread, 1000); CloseHandle(e->thread); CloseHandle(e->wake);
 #else
-        pthread_join(e->thread, NULL);
+        pthread_join(e->thread, NULL); sem_destroy(&e->wake);
 #endif
     }
 #ifdef _WIN32
-    if (e->hout) {
-        static const uint8_t off[9] = {0xF0, 0x00, 0x20, 0x29, 0x02, 0x18, 0x0E, 0x00, 0xF7};
-        memcpy(e->sysex, off, 9); send_sysex(e, 9); midiOutClose(e->hout);
-    }
+    if (e->hout) { memcpy(e->sysex, off, 9); send_sysex(e, 9); }
+    close_out(e);
     int gone = close_in(e);
 #else
-    int gone = 1;
+    if (e->seq_out && atomic_load(&e->midi_ok)) { memcpy(e->sysex, off, 9); send_sysex(e, 9); }
+    int gone = close_in(e);
+    close_out(e);
+    if (e->seq_look) A.snd_seq_close(e->seq_look);
 #endif
     if (e->have_dev) ma_device_uninit(&e->dev);
     if (e->have_ctx) ma_context_uninit(&e->ctx);

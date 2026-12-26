@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -12,7 +13,7 @@ from PySide6.QtCore import QByteArray, QLockFile, QObject, QSize, QStandardPaths
 from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
-                               QSizePolicy, QSlider, QVBoxLayout, QWidget)
+                               QScroller, QSizePolicy, QSlider, QVBoxLayout, QWidget)
 from . import engine as eng
 from . import look
 from . import pc
@@ -150,10 +151,8 @@ class SongRow(QWidget):
         v.setSpacing(1)
         h = QHBoxLayout()
         h.setSpacing(4)
-        self.title = Elide(title)
-        self.title.setFont(look.font(15, look.QFont.DemiBold))
+        self.title = Elide(title, 'song')
         self.x = button('', 'flat')
-        self.x.setFont(look.font(13))
         self.x.hide()
         self.x.clicked.connect(lambda *_: self.pressed.emit())
         h.addWidget(self.title, 1)
@@ -198,6 +197,8 @@ class Jobs(QObject):
         if sys.platform == 'win32':
             p = os.path.join(os.path.dirname(py), 'python.exe')
             py = p if os.path.exists(p) else py
+        stay = ['systemd-inhibit', '--what=idle:sleep', '--who=Padwork', '--why=Taking a song apart', '--mode=block']
+        stay = stay if sys.platform != 'win32' and shutil.which(stay[0]) else []
         cmd = [py, '-u', '-m', 'padwork.worker', job['path'], s['boards'], '--data', os.path.join(home(), 'data')]
         if s['quick']:
             cmd.append('--quick')
@@ -206,8 +207,8 @@ class Jobs(QObject):
         env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
         log = open(os.path.join(home(), 'log.txt'), 'ab')
         try:
-            self.proc = subprocess.Popen(cmd, cwd=APP, stdout=subprocess.PIPE, stderr=log, stdin=subprocess.DEVNULL, env=env,
-                                         creationflags=0x08000000 if sys.platform == 'win32' else 0)
+            self.proc = subprocess.Popen(stay + cmd, cwd=APP, stdout=subprocess.PIPE, stderr=log, stdin=subprocess.DEVNULL, env=env,
+                                         creationflags=0x08000000 if sys.platform == 'win32' else 0, start_new_session=sys.platform != 'win32')
         except OSError as e:
             job.update(state='failed', text=f'Could not start: {e}')
             self.changed.emit(job)
@@ -262,6 +263,11 @@ class Jobs(QObject):
         if sys.platform == 'win32':                         # the program behind python.exe goes too
             subprocess.run(['taskkill', '/T', '/F', '/PID', str(self.proc.pid)], creationflags=0x08000000, stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         self.proc.kill()
 
     def remove(self, job):
@@ -287,8 +293,10 @@ class Jobs(QObject):
 class Settings(dict):
     def __init__(self):
         music = QStandardPaths.writableLocation(QStandardPaths.MusicLocation) or os.path.expanduser('~')
-        super().__init__(boards=os.path.normpath(os.path.join(music, 'Padwork')), device='', period=256, light=0.16, samples=[], quick=False, queue=[], window='', volume=0.9, demo=True)
+        super().__init__(boards=os.path.normpath(os.path.join(music, 'Padwork')), device='', period=256, light=0.16, samples=[], quick=False, queue=[], window='', volume=0.9, demo=True, big=False)
         self.path = os.path.join(home(), 'settings.json')
+        if sys.platform != 'win32' and not os.path.exists(self.path):    # the first start on a Steam Deck
+            self['big'] = QApplication.primaryScreen().geometry().height() <= 800
         try:
             with open(self.path, encoding='utf-8') as f:
                 self.update({k: v for k, v in json.load(f).items() if k in self and type(v) is type(self[k])})
@@ -328,7 +336,7 @@ class SettingsDialog(QDialog):
             g.setRowMinimumHeight(r, 8)
             r += 1
         self.dev = QComboBox()
-        self.dev.addItem('The one Windows uses')
+        self.dev.addItem('The one the computer uses')
         self.dev.addItems(win.engine.devices())
         self.dev.setCurrentText(s['device']) if s['device'] else None
         row('Play through', self.dev)
@@ -519,7 +527,7 @@ class SoundPanel(QWidget):
 # ---------------------------------------------------------------- the window
 
 class Window(QMainWindow):
-    loaded = Signal(object, str)
+    loaded, launchpad = Signal(object, str), Signal(int, str, str)
 
     def __init__(self, silent=False):
         super().__init__()
@@ -536,13 +544,15 @@ class Window(QMainWindow):
         self.boards = []
         self.loop_on = False
         self.orig = False
-        self.seen_midi, self.midi_log, self.deaf = None, None, 0
+        self.link, self.before, self.deaf, self.ports, self.heard, self.lines = None, None, 0, '', '', 0
         self.bad_audio = False
+        self.big, self.rows_, self.seen_boards = self.set['big'], [], None
         self._build()
         self.jobs = Jobs(self)
         self.jobs.changed.connect(self._job_changed)
         self.jobs.ended.connect(self._job_ended)
         self.loaded.connect(self._loaded)
+        self.launchpad.connect(self._launchpad)
         for f in self.set['queue']:
             if os.path.exists(f):
                 self.jobs.add(f)
@@ -564,6 +574,7 @@ class Window(QMainWindow):
         self.slow_.timeout.connect(self.slow)
         self.slow_.start(2000)
         QTimer.singleShot(50, self.slow)
+        self.engine.watch(self.launchpad.emit)
 
     # ---- building the window
 
@@ -579,13 +590,12 @@ class Window(QMainWindow):
         h.setSpacing(0)
 
         # songs
-        left = QWidget()
-        left.setFixedWidth(240)
-        v = QVBoxLayout(left)
-        v.setContentsMargins(16, 18, 14, 14)
-        v.setSpacing(12)
+        self.left = QWidget()
+        self.left.setFixedWidth(240)
+        self.left_v = QVBoxLayout(self.left)
+        self.left_v.setContentsMargins(16, 18, 14, 14)
+        self.left_v.setSpacing(12)
         self.add_b = button('Add songs', 'main', 'You can also drop songs or folders anywhere in this window', self.choose)
-        v.addWidget(self.add_b)
         self.list = QListWidget()
         self.list.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -594,64 +604,46 @@ class Window(QMainWindow):
         self.list.itemClicked.connect(self._row_clicked)
         self.list.setFocusPolicy(Qt.StrongFocus)
         self.list.itemActivated.connect(self._row_clicked)
-        v.addWidget(self.list, 1)
         self.pad_note = label('', 'note', True)
         self.pad_note.linkActivated.connect(lambda _: self.pad_help())
-        v.addWidget(self.pad_note)
-        v.addWidget(button('Settings', 'small', on=self.settings), 0, Qt.AlignLeft)
-        h.addWidget(left)
-        h.addWidget(self._line())
+        self.set_b = button('Settings', 'small', on=self.settings)
+        self.big_b = button('Big view', 'small', 'Fills the screen, for touchscreens and small screens (F11)', lambda: self.set_big(not self.big))
+        self.quit_b = button('Close', 'small', on=self.close)
+        self.shelf = QWidget(root)                          # holds the parts that the current view does not show
+        self.shelf.hide()
+        h.addWidget(self.left)
+        self.line_l = self._line()
+        h.addWidget(self.line_l)
 
         # board
         mid = QWidget()
-        v = QVBoxLayout(mid)
-        v.setContentsMargins(22, 16, 22, 16)
+        self.mid_v = v = QVBoxLayout(mid)
         v.setSpacing(0)
         self.title = Elide('Padwork', 'title')
-        self.title.setFixedHeight(32)
-        v.addWidget(self.title)
         self.sub = Elide('', 'soft')
-        self.sub.setFixedHeight(20)
-        v.addWidget(self.sub)
-        v.addSpacing(10)
-        t = QHBoxLayout()
         self.seg = Segments(MODES)
         self.seg.set('listen')
         self.seg.chosen.connect(self.set_mode)
         self.hint = Elide('', 'soft')
-        t.addWidget(self.seg)
-        t.addSpacing(12)
-        t.addWidget(self.hint, 1)
-        v.addLayout(t)
-        v.addSpacing(10)
         self.pads = look.PadBoard()
         self.pads.pressed.connect(lambda i: self._pad(i, True))
         self.pads.released.connect(lambda i: self._pad(i, False))
         self.pads.button.connect(lambda i: self._round(i, True))
         self.pads.button_up.connect(lambda i: self._round(i, False))
         self.pads.picked.connect(self.pick)
-        v.addWidget(self.pads, 1)
-        v.addSpacing(12)
         self.strip = look.Strip()
         self.strip.seek.connect(lambda s: self.engine.send(eng.SEEK, 0, s))
         self.strip.loop.connect(self._loop_range)
         self.strip.setToolTip('Click to jump, drag to loop a part')
-        v.addWidget(self.strip)
-        v.addSpacing(12)
-        t = QHBoxLayout()
-        t.setSpacing(8)
         self.play_b = button('Play', 'main', 'Space', self.toggle_play)
-        self.play_b.setFixedWidth(84)
+        self.again_b = button('Restart', tip='Home', on=self.restart)
         self.time = label('0:00 / 0:00')
-        self.time.setFont(look.font(15, look.QFont.DemiBold, look.NARROW))
-        self.time.setMinimumWidth(92)
         self.time.setAlignment(Qt.AlignCenter)
         self.speed_l = label('Speed 100%', 'soft')
         self.speed_l.setMinimumWidth(80)
         self.speed_s = QSlider(Qt.Horizontal)
         self.speed_s.setRange(5, 20)
         self.speed_s.setValue(20)
-        self.speed_s.setFixedWidth(84)
         self.speed_s.setToolTip('Slows the song down without changing its pitch')
         self.speed_s.valueChanged.connect(lambda k: self.set_speed(k / 20))
         self.cmp_b = button('Compare', tip='Hold it down to hear the original song instead of the pads')
@@ -659,17 +651,18 @@ class Window(QMainWindow):
         self.cmp_b.released.connect(lambda: self.set_orig(False))
         self.loop_b = button('Loop', tip='Drag over the strip above to choose the part', check=True, on=self._loop_toggle)
         self.rec_b = button('Record', 'rec', 'Saves what you hear as a WAV file and what you press as a MIDI file', self.toggle_record, True)
-        for w in (self.play_b, button('Restart', tip='Home', on=self.restart), self.time, self.speed_l, self.speed_s):
-            t.addWidget(w)
-        t.addStretch()
-        for w in (self.cmp_b, self.loop_b, self.rec_b):
-            t.addWidget(w)
-        v.addLayout(t)
         h.addWidget(mid, 1)
-        h.addWidget(self._line())
+        self.side = QWidget()                               # only in the big view: songs and the main buttons, made for fingers
+        self.side.setStyleSheet(look.BIG)
+        self.side_v = QVBoxLayout(self.side)
+        self.side_v.setContentsMargins(4, 14, 16, 14)
+        self.side_v.setSpacing(12)
+        h.addWidget(self.side)
+        self.line_r = self._line()
+        h.addWidget(self.line_r)
 
         # layers and the chosen sound
-        right = QWidget()
+        self.right = right = QWidget()
         right.setFixedWidth(296)
         v = QVBoxLayout(right)
         v.setContentsMargins(18, 18, 16, 14)
@@ -701,12 +694,104 @@ class Window(QMainWindow):
 
         for key, f in ((Qt.Key_Space, self.toggle_play), (Qt.Key_Home, self.restart), (Qt.Key_Escape, self.stop)):
             QShortcut(QKeySequence(key), self, lambda f=f: None if isinstance(QApplication.focusWidget(), QLineEdit) else f())
+        QShortcut(QKeySequence(Qt.Key_F11), self, lambda: self.set_big(not self.big))
         self.resize(1330, 900)
         self.pads.setFocusPolicy(Qt.StrongFocus)
         self.pads.setFocus()
-        self.setMinimumSize(1250, 660)
+        self._arrange()
         if self.set['window']:
             self.restoreGeometry(QByteArray.fromBase64(self.set['window'].encode()))
+
+    def _arrange(self):
+        """puts the same parts where the normal or the big view wants them"""
+        def fill(box, *parts):
+            while box.count():
+                box.takeAt(0)
+            for p in parts:
+                if isinstance(p, int):
+                    box.addSpacing(p) if p else box.addStretch()
+                elif isinstance(p, tuple):
+                    box.addWidget(p[0], p[1])
+                else:
+                    box.addWidget(p)
+
+        def row(*parts, gap=8):
+            q = QWidget()
+            h = QHBoxLayout(q)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(gap)
+            fill(h, *parts)
+            return q
+        big, old = self.big, self.rows_
+        for w in (self.left, self.right, self.line_l, self.line_r):
+            w.setVisible(not big)
+        self.side.setVisible(big)
+        any_ = 16777215                                     # Qt's word for "no limit"
+        self.play_b.setFixedWidth(84) if not big else (self.play_b.setMinimumWidth(0), self.play_b.setMaximumWidth(any_))
+        self.speed_s.setFixedWidth(84) if not big else (self.speed_s.setMinimumWidth(60), self.speed_s.setMaximumWidth(any_))
+        self.time.setFont(look.font(21 if big else 15, look.QFont.DemiBold, look.NARROW))
+        self.time.setStyleSheet('font-size: 21px;' if big else 'font-size: 15px;')
+        self.time.setMinimumWidth(124 if big else 92)
+        self.speed_l.setMinimumWidth(104 if big else 80)
+        self.title.setFixedHeight(36 if big else 32)
+        self.sub.setFixedHeight(24 if big else 20)
+        self.big_b.setText('Small view' if big else 'Big view')
+        for w in (self.strip, self.cmp_b, self.loop_b, self.rec_b, self.add_b, self.set_b) if big else (self.quit_b,):
+            w.setParent(self.shelf)
+        if big:
+            self.rows_ = [row((self.play_b, 2), (self.again_b, 1), gap=10), row(self.time, 8, self.speed_l, (self.speed_s, 1), gap=6),
+                          row(self.big_b, 0, self.quit_b)]
+            self.mid_v.setContentsMargins(8, 8, 8, 8)
+            fill(self.mid_v, (self.pads, 1))
+            fill(self.side_v, self.title, self.sub, (self.list, 1), self.hint, self.seg, self.rows_[0], self.rows_[1], self.pad_note, self.rows_[2])
+            fill(self.left_v)
+            self.setMinimumSize(960, 560)
+            QScroller.grabGesture(self.list.viewport(), QScroller.LeftMouseButtonGesture)
+        else:
+            self.rows_ = [row(self.seg, 4, (self.hint, 1)),
+                          row(self.play_b, self.again_b, self.time, self.speed_l, self.speed_s, 0, self.cmp_b, self.loop_b, self.rec_b),
+                          row(self.set_b, self.big_b, 0)]
+            self.mid_v.setContentsMargins(22, 16, 22, 16)
+            fill(self.mid_v, self.title, self.sub, 10, self.rows_[0], 10, (self.pads, 1), 12, self.strip, 12, self.rows_[1])
+            fill(self.left_v, self.add_b, (self.list, 1), self.pad_note, self.rows_[2])
+            fill(self.side_v)
+            self.setMinimumSize(1250, 620)                  # what a 13 inch laptop leaves at 150%
+            QScroller.ungrabGesture(self.list.viewport())
+        for q in old:
+            q.deleteLater()
+
+    facts = []
+
+    def _facts(self):
+        if self.board:
+            self.sub.setText(', '.join(self.facts[:-1] if self.big else self.facts))
+            self.sub.update()
+
+    def set_big(self, big):
+        if big == self.big:
+            return
+        self.big = self.set['big'] = big
+        self._arrange()
+        self._facts()
+        self.fit()
+        self.refresh()
+        self.pads.setFocus()
+
+    def fit(self):
+        """shows the window: the big view fills the screen, and the normal one takes all of a screen that is too small for it"""
+        if self.big:
+            if sys.platform != 'win32':                     # in the Deck's Gaming Mode nobody else takes care of the size
+                self.setGeometry(self.screen().geometry())
+            return self.showFullScreen()
+        room, g = self.screen().availableGeometry(), self.normalGeometry()
+        small = g.width() > room.width() or g.height() + 32 > room.height()
+        self.setWindowState((self.windowState() & ~Qt.WindowFullScreen) | (Qt.WindowMaximized if small else Qt.WindowNoState))
+        self.show()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.big:                                        # the board is square and as high as the screen; the rest belongs to the songs
+            self.side.setFixedWidth(int(min(620, max(380, self.width() - self.height()))))
 
     def _line(self):
         q = QFrame()
@@ -727,52 +812,72 @@ class Window(QMainWindow):
         return ok
 
     def slow(self):
-        L, e = self.engine.L, self.engine.e
-        r = L.pw_midi_check(e) or L.pw_midi_open(e)
-        self.deaf = self.deaf + 1 if r == 2 else 0
-        now = (r, self.deaf > 3)
-        if now != self.seen_midi:
-            self.seen_midi = now
-            t = {1: 'Launchpad connected', 2: 'Launchpad found. Press any pad to check it.',
-                 0: 'No Launchpad found yet. Plug it in, or click the pads with the mouse.',
-                 -1: 'The Launchpad is in use by another program. Close that program (Ableton, for example).'}.get(r, 'The Launchpad did not answer. Unplug it and plug it back in.')
-            if self.deaf > 3:
-                t = f'The Launchpad lights up, but no presses arrive. <a href="help" style="color:{look.INK}">What helps</a>'
-            self.pad_note.setText(t)
-            self.paint_buttons()
-        ports, heard = self.engine.midi_note()
-        if (ports, r) != self.midi_log:                     # one line in log.txt whenever something about the connection changes
-            if self.midi_log is None or r != self.midi_log[1]:
-                print(time.strftime('%Y-%m-%d %H:%M:%S'), pc.report(), flush=True)
-            self.midi_log = (ports, r)
-            print(time.strftime('%Y-%m-%d %H:%M:%S'), f'Launchpad {r}: {ports} {heard}', flush=True)
-        q = self.engine.state()['quiet']
-        if self.bad_audio or q > 3:                         # the sound device went away: move to whatever there is now
+        if self._boards_there() != self.seen_boards:
+            self.refresh()
+        was, q = self.bad_audio, self.engine.state()['quiet']
+        if was or q > 3:                                    # the sound device went away: move to whatever there is now
             rate = self.engine.state()['rate']
             if self.open_audio() and self.engine.state()['rate'] != rate and self.board:
                 self.open_board(self.board.folder)
+        if was != self.bad_audio:
+            self._note()
+
+    def _launchpad(self, r, ports, heard):
+        """the engine reports about the connection to the Launchpad: 1 = connected, 2 = the lights work but nothing has been heard yet,
+        0 = not plugged in, -1 = another program is using it, -2 = other error"""
+        if r != self.link:
+            if self.link != 2:
+                self.before = self.link
+            self.lines = 0
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), pc.report(), flush=True)
+        if r != self.link or (ports != self.ports and self.lines < 8):      # log.txt tells whenever something about it changes
+            self.lines += 1
+            print(time.strftime('%Y-%m-%d %H:%M:%S'), f'Launchpad {r}: {ports} {heard}', flush=True)
+        self.deaf = self.deaf + 1 if r == 2 else 0
+        new = r != self.link
+        self.link, self.ports, self.heard = r, ports, heard
+        if new or self.deaf == 5:
+            self._note()
+            self.paint_buttons()
+
+    def _note(self):
+        """the line below the board: is the Launchpad there, and does it work?"""
         if self.bad_audio:
-            self.pad_note.setText('No sound device found. Plug in speakers or headphones, or choose one in Settings.')
-            self.seen_midi = None
+            t = 'No sound device found. Plug in speakers or headphones, or choose one in Settings.'
+        elif self.deaf > 4:
+            t = ('The Launchpad lights up, but no presses arrive. Unplug it and plug it back in. '
+                 f'<a href="help" style="color:{look.INK}">More help</a>')
+        else:
+            t = {None: '', 1: 'Launchpad connected',
+                 2: 'The Launchpad went quiet. Connecting again.' if self.before == 1 else 'Launchpad found, checking the connection',
+                 0: 'No Launchpad found yet. Plug it in, or play the pads on the screen.',
+                 -1: 'The Launchpad is in use by another program. Close that program (Ableton, for example).'
+                 }.get(self.link, 'The Launchpad did not answer. Unplug it and plug it back in.')
+        self.pad_note.setText(t)
 
     def pad_help(self):
         """the lights work, but nothing comes back"""
         d = pc.makers_driver()
-        if d:
-            why = (f"This PC runs the Launchpad with a driver from {d['maker']} (version {d['version']}). With such drivers, "
-                   "the new MIDI system of Windows 11 can throw every press away. Windows' own driver does not have this problem, and the Launchpad MK2 works with it.")
-            steps = ('1. Open Windows Settings > Apps > Installed apps and search for Novation.\n2. Uninstall Novation USB Midi.\n'
-                     '3. Unplug the Launchpad, plug it back in and start Padwork again.')
+        again = '1. Unplug the Launchpad and plug it back in. Padwork notices that by itself.\n'
+        if sys.platform != 'win32':
+            why = 'The Launchpad takes lights from Padwork, but nothing comes back. Padwork keeps trying.'
+            steps = again + '2. If that does not help, plug it straight into the device, or into a dock with its own power.'
         else:
-            why = 'Windows lets Padwork send lights to the Launchpad, but passes nothing back.'
-            steps = ('1. Close other music programs and Padwork.\n2. Unplug the Launchpad and restart the PC.\n'
-                     '3. Plug the Launchpad back in, start Padwork and press a pad.')
-        q = QMessageBox(QMessageBox.NoIcon, 'Padwork', f'{why}\n\n{steps}\n\nIf that does not help, the details show what Windows reports.', QMessageBox.Ok, self)
+            why = ('Windows sends lights to the Launchpad, but passes nothing back. That can happen after the PC has slept. '
+                   'Padwork has closed the connection and opened it again, and keeps trying.')
+            steps = again
+            if d:
+                steps += (f"2. If that does not help: this PC runs the Launchpad with a driver from {d['maker']} (version {d['version']}). With such drivers, "
+                          'Windows 11 can throw every press away, and the Launchpad MK2 works without it. Open Windows Settings > Apps > Installed apps, '
+                          'search for Novation, uninstall Novation USB Midi and plug the Launchpad in again.\n3. ')
+            else:
+                steps += '2. '
+            steps += 'Close other programs that use MIDI, also browser tabs, and restart the PC.'
+        q = QMessageBox(QMessageBox.NoIcon, 'Padwork', f'{why}\n\n{steps}\n\nIf it stays like this, the details show what the computer reports.', QMessageBox.Ok, self)
         copy = q.addButton('Copy details', QMessageBox.ActionRole)
         q.exec()
         if q.clickedButton() is copy:
-            ports, heard = self.engine.midi_note()
-            QApplication.clipboard().setText(f'{pc.report()}\n{ports}\n{heard}')
+            QApplication.clipboard().setText(f'{pc.report()}\n{self.ports}\n{self.heard}')
 
     # ---- the list of songs
 
@@ -807,6 +912,14 @@ class Window(QMainWindow):
                 continue
         return sorted(out, key=lambda b: -b['when'])
 
+    def _boards_there(self):
+        """changes when a board is copied in or taken away outside Padwork"""
+        try:
+            return sorted((d.name, os.path.isdir(os.path.join(d.path, 'sounds')) and os.path.getsize(os.path.join(d.path, 'board.json')))
+                          for d in os.scandir(self.set['boards']) if os.path.exists(os.path.join(d.path, 'board.json')))
+        except OSError:
+            return []
+
     def refresh(self):
         self.boards = self.scan()
         self.list.clear()
@@ -818,6 +931,7 @@ class Window(QMainWindow):
         for j in self.jobs.list:
             self._job_changed(j)
         self._mark()
+        self.seen_boards = self._boards_there()
         self.set['queue'] = [j['path'] for j in self.jobs.list if j['state'] in ('waiting', 'running')]
         self.set.keep()
         self._empty()
@@ -827,7 +941,7 @@ class Window(QMainWindow):
         it.setData(Qt.UserRole, data)
         self.list.addItem(it)
         self.list.setItemWidget(it, w)
-        it.setSizeHint(QSize(0, 56))
+        it.setSizeHint(QSize(0, 74 if self.big else 56))
         if data[0] == 'job':
             self.rows[id(data[1])] = (w, it)
             w.pressed.connect(lambda j=data[1]: self._job_button(j))
@@ -859,7 +973,7 @@ class Window(QMainWindow):
         w.x.show()
         width = self.list.viewport().width() - 18
         lines = w.sub.fontMetrics().boundingRect(0, 0, max(80, width), 400, Qt.TextWordWrap, j['text']).height()
-        it.setSizeHint(QSize(0, 38 + lines + (10 if j['state'] == 'running' else 2)))
+        it.setSizeHint(QSize(0, (50 if self.big else 38) + lines + (10 if j['state'] == 'running' else 2)))
         if self.board is None:
             self._empty()
 
@@ -914,7 +1028,7 @@ class Window(QMainWindow):
             self.unload()
         from PySide6.QtCore import QFile
         if not QFile.moveToTrash(d['folder']):
-            self.say('Windows would not move that folder. Is a file in it open in another program?')
+            self.say('That folder could not be moved. Is a file in it open in another program?')
         self.refresh()
 
     def choose(self):
@@ -1069,7 +1183,8 @@ class Window(QMainWindow):
         t = b.b.get('tempo')
         bits = [b.b['artist']] if b.b['artist'] else []
         bits += [f"{len(b.sounds)} sounds"] + ([f"{t['bpm']:.0f} beats per minute"] if t else []) + [f"the pads rebuild {b.b['covered']}% of the song"]
-        self.sub.setText(', '.join(bits))
+        self.facts = bits
+        self._facts()
         self.title.update()
         self.sub.update()
         self._layers()
@@ -1439,7 +1554,7 @@ class Window(QMainWindow):
     def closeEvent(self, e):
         if self.jobs.now and not getattr(self, 'force', False):
             q = QMessageBox(QMessageBox.NoIcon, 'Padwork', f"“{self.jobs.now['name']}” is still being taken apart.\n\n"
-                            'If you close Padwork now, it starts over the next time you open it.', QMessageBox.Cancel, self)
+                            'If you close Padwork now, it goes on from here the next time you open it.', QMessageBox.Cancel, self)
             q.addButton('Close', QMessageBox.AcceptRole)
             q.exec()
             if q.buttonRole(q.clickedButton()) != QMessageBox.AcceptRole:
@@ -1448,7 +1563,8 @@ class Window(QMainWindow):
             self.toggle_record()
         self.keep_board()
         self.set['queue'] = [j['path'] for j in self.jobs.list if j['state'] in ('waiting', 'running')]
-        self.set['window'] = bytes(self.saveGeometry().toBase64()).decode()
+        if not self.big:
+            self.set['window'] = bytes(self.saveGeometry().toBase64()).decode()
         self.set.keep()
         self.tick_.stop()
         self.slow_.stop()
@@ -1467,6 +1583,7 @@ def main():
         sys.stdout = sys.stderr = f
     app = QApplication(sys.argv[:1])
     app.setApplicationName('Padwork')
+    app.setDesktopFileName('padwork')                       # on Linux: which icon belongs to the window
     look.load_fonts()
     app.setStyle('Fusion')
     app.setFont(look.font(14))
@@ -1483,7 +1600,7 @@ def main():
                     QMessageBox.Ok).exec()
     sys.excepthook = oops
     w = Window(silent='--silent' in sys.argv)               # --silent: for trying things out without a sound device
-    w.show()
+    w.fit()
     songs = [a for a in sys.argv[1:] if os.path.exists(a)]
     if songs:
         w.add(songs)

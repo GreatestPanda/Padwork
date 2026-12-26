@@ -2,6 +2,7 @@
 import ctypes as C
 import os
 import sys
+import threading
 import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,11 +46,31 @@ class Engine:
         self.e = self.L.pw_new(rate)
         self._s = np.zeros(16)
         self._led = np.zeros((80, 3), 'u1')
+        self._watch, self._over = None, threading.Event()
 
     def close(self):
+        self._over.set()
+        if self._watch:
+            self._watch.join(5)
+            if self._watch.is_alive():
+                return                                      # Windows does not let go of the port. The end of the program will.
         if self.e:
             self.L.pw_free(self.e)
             self.e = None
+
+    def watch(self, tell):
+        """Looks after the connection to the Launchpad and calls tell(state, ports, what has been heard) about every two seconds.
+        It has a thread of its own, because opening and closing a port can take a while and the window must not wait for that."""
+        def run():
+            last = None
+            while not self._over.is_set():
+                r = self.L.pw_midi_check(self.e) or self.L.pw_midi_open(self.e)
+                if not self._over.is_set():
+                    tell(r, *self.midi_note())
+                self._over.wait(0.7 if r == 2 and last != 2 else 2)     # a new connection is looked at sooner: does it answer?
+                last = r
+        self._watch = threading.Thread(target=run, daemon=True)
+        self._watch.start()
 
     def open_audio(self, device=-1, period=256, silent=False):
         r = self.L.pw_audio_open(self.e, device, period, int(silent))

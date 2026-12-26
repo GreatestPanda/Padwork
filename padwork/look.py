@@ -1,8 +1,8 @@
 """How Padwork looks: colours, fonts and the hand-drawn parts of the window (the pad board, the strip, the waveform)."""
 import os
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontDatabase, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen,
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import (QBrush, QColor, QEventPoint, QFont, QFontDatabase, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QRadialGradient)
 from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
 
@@ -55,6 +55,7 @@ QLabel#head {{ font-size: 17px; font-weight: 600; }}
 QLabel#soft {{ color: {SOFT}; }}
 QLabel#note {{ color: {SOFT}; font-size: 13px; }}
 QLabel#bad {{ color: {RED}; }}
+QLabel#song {{ font-size: 15px; font-weight: 600; }}
 QListWidget {{ background: transparent; border: 0; outline: 0; }}
 QListWidget::item {{ border: 0; padding: 0; margin: 0 0 2px 0; border-radius: 5px; }}
 QListWidget::item:hover {{ background: rgba(255,255,255,50); }}
@@ -75,6 +76,26 @@ QMenu::item {{ padding: 5px 18px; border-radius: 3px; }}
 QMenu::item:selected {{ background: {INK}; color: white; }}
 """
 
+# the big view: the same parts, made for fingers
+BIG = """
+QPushButton { font-size: 20px; border-radius: 7px; padding: 0 8px; min-height: 58px; }
+QPushButton#seg, QPushButton#segl, QPushButton#segr { padding: 0 4px; }
+QPushButton#seg { border-radius: 0; }
+QPushButton#segl { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+QPushButton#segr { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+QPushButton#small { font-size: 17px; min-height: 42px; padding: 0 14px; }
+QPushButton#flat { font-size: 17px; min-height: 30px; }
+QLabel#title { font-size: 28px; }
+QLabel#soft { font-size: 18px; }
+QLabel#note, QLabel#bad { font-size: 16px; }
+QLabel#song { font-size: 21px; }
+QSlider { min-height: 40px; }
+QSlider::groove:horizontal { height: 6px; border-radius: 3px; }
+QSlider::handle:horizontal { width: 32px; height: 32px; margin: -13px 0; border-radius: 16px; }
+QScrollBar:vertical { width: 14px; }
+QScrollBar::handle:vertical { border-radius: 7px; min-height: 60px; }
+"""
+
 FROST = np.array([0.60, 0.59, 0.565])                        # an unlit pad in a normally lit room
 EMPTY = np.array([0.255, 0.255, 0.25])
 
@@ -91,7 +112,7 @@ def qc(rgb, a=1.0):
 
 
 class PadBoard(QWidget):
-    """the board on screen: shows exactly the lights the Launchpad shows, and can be played with the mouse"""
+    """the board on screen: shows exactly the lights the Launchpad shows, and can be played with the mouse or with fingers"""
     pressed, released, button, button_up, picked = Signal(int), Signal(int), Signal(int), Signal(int), Signal(int)
 
     def __init__(self):
@@ -106,6 +127,7 @@ class PadBoard(QWidget):
         self.setMinimumSize(320, 320)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
+        self.setAttribute(Qt.WA_AcceptTouchEvents)
         self._bg = None
 
     def sizeHint(self):
@@ -272,6 +294,46 @@ class PadBoard(QWidget):
             if self.round_rect(i).adjusted(-4, -4, 4, 4).contains(pos):
                 return 'round', i
         return None, None
+
+    def event(self, e):
+        """several fingers at once; every finger holds its own pad"""
+        t = e.type()
+        if t not in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd, QEvent.TouchCancel):
+            return super().event(e)
+        if t == QEvent.TouchCancel:
+            for f in [k for k in self.down if isinstance(k, tuple)]:
+                self._lift(f)
+        for q in () if t == QEvent.TouchCancel else e.points():
+            f = ('finger', q.id())
+            if q.state() == QEventPoint.State.Released:
+                self._lift(f)
+                continue
+            if q.state() == QEventPoint.State.Stationary:
+                continue
+            k, i = self._at(q.position())
+            if k == 'pad' and self.items[i] is None:
+                k = None
+            first = q.state() == QEventPoint.State.Pressed
+            if self.down.get(f) == (k, i) or (k == 'round' and not first):
+                continue                                    # round buttons answer to a tap, not to a finger sliding by
+            self._lift(f)
+            if k == 'pad':
+                self.down[f] = (k, i)
+                if first:
+                    self.picked.emit(self.items[i]['slot'])
+                self.pressed.emit(i)
+            elif k == 'round':
+                self.down[f] = (k, i)
+                self.button.emit(i)
+        e.accept()
+        return True
+
+    def _lift(self, finger):
+        k, i = self.down.pop(finger, (None, None))
+        if k == 'pad':
+            self.released.emit(i)
+        elif k == 'round':
+            self.button_up.emit(i)
 
     def mousePressEvent(self, e):
         k, i = self._at(e.position())

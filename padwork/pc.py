@@ -61,7 +61,12 @@ def makers_driver():
 def windows():
     """version of Windows and of its MIDI system, for the log"""
     if sys.platform != 'win32':
-        return sys.platform
+        import platform
+        try:
+            name = platform.freedesktop_os_release().get('PRETTY_NAME', '')
+        except OSError:
+            name = ''
+        return f'{name} Linux {platform.release()}'.strip()
     w = r'SOFTWARE\Microsoft\Windows NT\CurrentVersion'
     v = sys.getwindowsversion()
     t = f"Windows {_read(w, 'DisplayVersion') or ''} {v.major}.{v.minor}.{v.build}.{_read(w, 'UBR') or 0}"
@@ -70,5 +75,7 @@ def windows():
 
 
 def report():
+    if sys.platform != 'win32':
+        return windows()
     d = '; '.join(f"{q['maker']} {q['version']} ({q['service']}, {q['file']}{'' if q['here'] else ', not plugged in now'})" for q in launchpad_drivers()) or 'none found'
     return f'{windows()}, Launchpad driver: {d}'
