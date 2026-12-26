@@ -1,0 +1,79 @@
+// Made by Padwork. Every key plays one sound from the song; it matches the "pads" MIDI file.
+<global> ampeg_release=0.06
+
+// Kick
+<region> sample=sounds\001 Kick.wav key=0 pitch_keycenter=0 volume=-6.49 amp_veltrack=80 loop_mode=one_shot
+// Snare
+<region> sample=sounds\002 Snare.wav key=1 pitch_keycenter=1 volume=-5.38 amp_veltrack=80 loop_mode=one_shot
+// Closed hat 1
+<region> sample=sounds\003 Closed hat 1.wav key=2 pitch_keycenter=2 volume=-6.05 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+// Tom 2
+<region> sample=sounds\repaired\004 Tom 2.wav key=3 pitch_keycenter=3 volume=-9.60 amp_veltrack=80 loop_mode=one_shot
+// Tom 3
+<region> sample=sounds\repaired\005 Tom 3.wav key=4 pitch_keycenter=4 volume=-17.17 amp_veltrack=80 loop_mode=one_shot
+// Tom 1
+<region> sample=sounds\repaired\006 Tom 1.wav key=5 pitch_keycenter=5 volume=-11.91 amp_veltrack=80 loop_mode=one_shot
+// Open hat 1
+<region> sample=sounds\007 Open hat 1.wav key=6 pitch_keycenter=6 volume=-9.51 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+// Open hat 2
+<region> sample=sounds\008 Open hat 2.wav key=7 pitch_keycenter=7 volume=-9.19 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+// Open hat 3
+<region> sample=sounds\009 Open hat 3.wav key=8 pitch_keycenter=8 volume=-13.68 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+// Percussion
+<region> sample=sounds\repaired\010 Percussion.wav key=9 pitch_keycenter=9 volume=-22.98 amp_veltrack=80 loop_mode=one_shot
+// Bass C2
+<region> sample=sounds\011 Bass C2.wav key=10 pitch_keycenter=10 volume=-9.13 amp_veltrack=80
+// Bass F1
+<region> sample=sounds\012 Bass F1.wav key=11 pitch_keycenter=11 volume=-9.40 amp_veltrack=80
+// Bass A1
+<region> sample=sounds\013 Bass A1.wav key=12 pitch_keycenter=12 volume=-8.64 amp_veltrack=80
+// Bass G1
+<region> sample=sounds\014 Bass G1.wav key=13 pitch_keycenter=13 volume=-9.94 amp_veltrack=80
+// Bass G2
+<region> sample=sounds\015 Bass G2.wav key=14 pitch_keycenter=14 volume=-9.60 amp_veltrack=80
+// Bass A2
+<region> sample=sounds\016 Bass A2.wav key=15 pitch_keycenter=15 volume=-10.03 amp_veltrack=80
+// Bass F2
+<region> sample=sounds\017 Bass F2.wav key=16 pitch_keycenter=16 volume=-9.44 amp_veltrack=80
+// Bass E2
+<region> sample=sounds\018 Bass E2.wav key=17 pitch_keycenter=17 volume=-8.37 amp_veltrack=80
+// Bass D2
+<region> sample=sounds\019 Bass D2.wav key=18 pitch_keycenter=18 volume=-9.01 amp_veltrack=80
+// Bass C3
+<region> sample=sounds\020 Bass C3.wav key=19 pitch_keycenter=19 volume=-10.74 amp_veltrack=80
+// Keys C4
+<region> sample=sounds\021 Keys C4.wav key=20 pitch_keycenter=20 volume=-18.75 amp_veltrack=80
+// Keys E4
+<region> sample=sounds\022 Keys E4.wav key=21 pitch_keycenter=21 volume=-19.42 amp_veltrack=80
+// Keys A3
+<region> sample=sounds\repaired\023 Keys A3.wav key=22 pitch_keycenter=22 volume=-15.48 amp_veltrack=80
+// Keys G4
+<region> sample=sounds\repaired\024 Keys G4.wav key=23 pitch_keycenter=23 volume=-16.93 amp_veltrack=80
+// Keys G3
+<region> sample=sounds\repaired\025 Keys G3.wav key=24 pitch_keycenter=24 volume=-18.37 amp_veltrack=80
+// Keys F4
+<region> sample=sounds\026 Keys F4.wav key=25 pitch_keycenter=25 volume=-19.59 amp_veltrack=80
+// Keys B3
+<region> sample=sounds\repaired\027 Keys B3.wav key=26 pitch_keycenter=26 volume=-17.71 amp_veltrack=80
+// Keys C5
+<region> sample=sounds\028 Keys C5.wav key=27 pitch_keycenter=27 volume=-12.10 amp_veltrack=80
+// Keys A5
+<region> sample=sounds\029 Keys A5.wav key=28 pitch_keycenter=28 volume=-11.13 amp_veltrack=80
+// Keys D4
+<region> sample=sounds\030 Keys D4.wav key=29 pitch_keycenter=29 volume=-20.18 amp_veltrack=80
+// Keys E5
+<region> sample=sounds\031 Keys E5.wav key=30 pitch_keycenter=30 volume=-10.35 amp_veltrack=80
+// Keys G5
+<region> sample=sounds\032 Keys G5.wav key=31 pitch_keycenter=31 volume=-11.13 amp_veltrack=80
+// Keys A4
+<region> sample=sounds\repaired\033 Keys A4.wav key=32 pitch_keycenter=32 volume=-16.48 amp_veltrack=80
+// Keys D5
+<region> sample=sounds\034 Keys D5.wav key=33 pitch_keycenter=33 volume=-10.96 amp_veltrack=80
+// Keys F5
+<region> sample=sounds\035 Keys F5.wav key=34 pitch_keycenter=34 volume=-10.29 amp_veltrack=80
+// Keys B4
+<region> sample=sounds\036 Keys B4.wav key=35 pitch_keycenter=35 volume=-12.36 amp_veltrack=80
+// Keys C3
+<region> sample=sounds\repaired\037 Keys C3.wav key=36 pitch_keycenter=36 volume=-14.44 amp_veltrack=80
+// Keys B5
+<region> sample=sounds\repaired\038 Keys B5.wav key=37 pitch_keycenter=37 volume=-22.11 amp_veltrack=80

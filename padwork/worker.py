@@ -1,0 +1,160 @@
+"""Turns one song into a board, in its own process so the window stays quick and a song can be stopped at any time.
+Run as:  python -m padwork.worker song.mp3 "Boards folder"      Progress is printed as one JSON line at a time."""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import traceback
+import numpy as np
+
+
+def say(**k):
+    sys.stdout.write(json.dumps(k, ensure_ascii=True) + '\n')
+    sys.stdout.flush()
+
+
+def gentle():
+    """run in the background without slowing the computer down"""
+    try:
+        if sys.platform == 'win32':
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x4000)
+        else:
+            os.nice(5)
+    except Exception:
+        pass
+
+
+def main():
+    p = argparse.ArgumentParser(description='Take a song apart and save it as a Padwork board.')
+    p.add_argument('song')
+    p.add_argument('boards')
+    p.add_argument('--data', default=None, help='where the splitter is kept once it is downloaded')
+    p.add_argument('--quick', action='store_true', help='faster, a little less clean')
+    p.add_argument('--samples', action='append', default=[], help='a folder with your own samples to compare with')
+    p.add_argument('--device', default=None, choices=[None, 'cpu', 'cuda'])
+    a = p.parse_args()
+    gentle()
+    t0 = time.time()
+    try:
+        run(a, t0)
+    except KeyboardInterrupt:
+        say(error='Stopped.')
+        sys.exit(2)
+    except Exception as e:
+        traceback.print_exc()
+        text = str(e) if isinstance(e, RuntimeError) else f'{type(e).__name__}: {e}'
+        if 'out of memory' in text.lower() or isinstance(e, MemoryError):
+            text = 'There was not enough memory for this song. Close other programs and try again.'
+        say(error=text)
+        sys.exit(1)
+
+
+def _place(folder, song):
+    """the same song again replaces its board; another song with the same name gets a folder of its own"""
+    base, k = folder, 1
+    while True:
+        try:
+            with open(os.path.join(folder, 'board.json'), encoding='utf-8') as f:
+                there = json.load(f).get('source', '')
+        except (OSError, ValueError):
+            return folder
+        if os.path.normcase(there) == os.path.normcase(song):
+            return folder
+        k += 1
+        folder = f'{base} ({k})'
+
+
+def run(a, t0):
+    from . import layers, library
+    from .audiofile import load
+    from .board import safe
+    from .dsp import SR
+    data = a.data or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'data')
+    say(step='Opening the song', done=0.0)
+    mix, tags = load(a.song)
+    n = mix.shape[1]
+    if n > 15 * 60 * SR:
+        raise RuntimeError('This is longer than 15 minutes. Please cut it down to one song first.')
+    if np.abs(mix).max() < 1e-3:
+        raise RuntimeError('This file is silent.')
+    title, artist = tags['title'].strip(), tags['artist'].strip()
+    if not title:                                           # no tags: read them from the file's name
+        title = re.sub(r'^\d{1,3}[ .)_-]+(?=\S)', '', re.sub(r'_+', ' ', os.path.splitext(os.path.basename(a.song))[0])).strip() or 'Untitled'
+        if not artist and ' - ' in title:
+            artist, title = [q.strip() for q in title.split(' - ', 1)]
+    folder = _place(os.path.join(a.boards, safe(f'{artist} - {title}' if artist else title)), os.path.abspath(a.song))
+    models = os.path.join(data, 'splitter')
+    missing = any(not os.path.exists(os.path.join(models, m[0])) for m in layers.MODELS.values())
+    if missing:
+        layers.fetch(models, lambda f, s: say(step=s, done=0.0, download=round(f, 4)))
+    dev, dname = (a.device, a.device) if a.device else layers.pick_device()
+    A, B, C = 0.80, 0.14, 0.06                              # rough share of the time each stage takes on a processor
+    if dev == 'cuda':
+        A, B, C = 0.45, 0.42, 0.13
+    say(step='Splitting the song', done=0.01, device=dname, title=title, artist=artist, length=n / SR)
+
+    def tell(f, text, left=None):                           # (A is looked up each time, because it can change below)
+        say(step=text, done=round(0.01 + 0.98 * A * f, 4), left=None if left is None else round(left / A * (1 - A * f) / max(1 - f, 0.05) if f < 0.95 else left + 30))
+    try:
+        L = layers.split(mix, models, tell, quick=a.quick, device=dev)
+    except Exception:
+        if dev != 'cuda':
+            raise
+        traceback.print_exc()                               # the card is too small, too old or too new: the processor can do it too
+        A, B, C, dname = 0.80, 0.14, 0.06, 'processor'
+        say(step='The graphics card could not do it, so the processor takes over', done=0.01)
+        L = layers.split(mix, models, tell, quick=a.quick, device='cpu')
+    build(mix, L, folder, dict(title=title, artist=artist, source=os.path.abspath(a.song), quick=a.quick, device=dname), library.FOLDER,
+          a.samples, t0, A, B, C)
+
+
+def build(mix, L, folder, about, lib, own, t0, A=0.8, B=0.14, C=0.06):
+    """from layers to a finished board on disk"""
+    from . import library, song
+    from .board import save
+    from .dsp import SR, db, power
+    n = mix.shape[1]
+    sounds = song.take_apart(mix, L, lambda f, text: say(step=text, done=round(0.01 + 0.98 * (A + B * f), 4)))
+    say(step='Checking every sound against the song', done=round(0.01 + 0.98 * (A + 0.93 * B), 4))
+    sounds = song.finish(sounds, L, mix)
+    if not sounds:
+        raise RuntimeError('No separate sounds were found in this song.')
+    ch = song.whole_chords(song.chords(sounds), sounds, L, mix)
+    versions, tones = {}, {}
+    if os.path.isdir(lib) or own:
+        say(step='Comparing with the sample library', done=round(0.01 + 0.98 * (A + B), 4))
+        versions, tones = song.compare(sounds, library.Library(lib, own),
+                                       lambda f: say(step='Comparing with the sample library', done=round(0.01 + 0.98 * (A + B + C * 0.8 * f), 4)))
+    say(step='Rebuilding the song from its sounds', done=0.97)
+    Y = song.rebuild(sounds, n)
+    names = [l for l in song.ORDER if any(c['layer'] == l for c in sounds)]
+    src = {'Drums': L['drums'], 'Bass': L['bass'], 'Vocals': L['lead'], 'Backing vocals': L['back']}
+    per = []
+    inst = [l for l in names if l not in src]
+    for l in names:
+        ref = src.get(l) if l in src else L['rest']
+        got = song.rebuild(sounds, n, [l] if l in src else inst)
+        per.append(dict(name=l, colour=COL(song, sounds, l), sounds=sum(c['layer'] == l for c in sounds), covered=round(100 * song.explained(ref, got))))
+    info = dict(about, length=round(n / SR, 3), tempo=song.tempo(mix, sounds), covered=round(100 * song.explained(mix, Y)), layers=per,
+                instruments=tones, minutes=round((time.time() - t0) / 60, 1))
+    say(step='Saving the board', done=0.985)
+    stems = {'Original': mix, 'Drums': L['drums'], 'Bass': L['bass'], 'Vocals': L['vocals'], 'Instruments': L['rest'], 'Left over': mix - Y}
+    quiet = lambda x: db(power(x) / (power(mix) + 1e-12)) < -45
+    stems = {k: (None if x is None or (k not in ('Original', 'Left over') and quiet(x)) else x) for k, x in stems.items()}
+    folder = save(folder, sounds, ch, info, stems, versions)
+    say(step='Done', done=1.0, folder=folder, covered=info['covered'], sounds=len(sounds), minutes=info['minutes'])
+
+
+def COL(song, sounds, l):
+    from .board import colour
+    c = next(c for c in sounds if c['layer'] == l)
+    return [1, .30, 0] if l == 'Drums' else colour(dict(c, part=None))
+
+
+if __name__ == '__main__':
+    main()

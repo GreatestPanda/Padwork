@@ -1,0 +1,10 @@
+* text=auto
+*.bat -text
+*.dll binary
+*.sf2 binary
+*.flac binary
+*.wav binary
+*.mid binary
+*.onnx binary
+*.ttf binary
+*.png binary
