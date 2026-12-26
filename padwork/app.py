@@ -761,7 +761,7 @@ class Window(QMainWindow):
         if d:
             why = (f"This PC runs the Launchpad with a driver from {d['maker']} (version {d['version']}). With such drivers, "
                    "the new MIDI system of Windows 11 can throw every press away. Windows' own driver does not have this problem, and the Launchpad MK2 works with it.")
-            steps = ('1. Open Windows Settings > Apps > Installed apps and search for Novation.\n2. Uninstall the Novation USB driver.\n'
+            steps = ('1. Open Windows Settings > Apps > Installed apps and search for Novation.\n2. Uninstall Novation USB Midi.\n'
                      '3. Unplug the Launchpad, plug it back in and start Padwork again.')
         else:
             why = 'Windows lets Padwork send lights to the Launchpad, but passes nothing back.'

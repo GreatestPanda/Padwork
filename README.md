@@ -45,7 +45,7 @@ There are three modes:
 Windows 11 has a new MIDI system. It can throw away every press from a device that runs on its maker's own driver, while the lights keep working ([Microsoft's report](https://github.com/microsoft/MIDI/issues/1146)). The Launchpad MK2 does not need Novation's driver:
 
 1. Open **Settings > Apps > Installed apps** and search for Novation.
-2. Uninstall the Novation USB driver.
+2. Uninstall **Novation USB Midi**. Other Novation gear can still need it, for example the first Launchpad from 2009.
 3. Unplug the Launchpad, plug it back in and start Padwork again.
 
 If there is no such driver, unplug the Launchpad, restart the PC and plug it back in. When nothing arrives, Padwork says so at the bottom left, and **What helps** there shows which driver your PC uses.

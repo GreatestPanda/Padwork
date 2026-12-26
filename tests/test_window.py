@@ -174,7 +174,7 @@ class Window(unittest.TestCase):
             w.pad_note.linkActivated.emit('help')
         finally:
             w.engine.L, pc.makers_driver = real, find
-        self.assertIn('Uninstall the Novation USB driver', self.said[0])
+        self.assertIn('Uninstall Novation USB Midi', self.said[0])
         self.assertIn('restart the PC', self.said[1])
         w.slow()
         self.assertNotIn('no presses arrive', w.pad_note.text())
