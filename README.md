@@ -42,7 +42,7 @@ There are three modes:
 
 ## If the pads light up but presses do nothing
 
-Windows 11 has a new MIDI system. It can throw away every press from a device that runs on its maker's own driver, while the lights keep working ([Microsoft's report](https://github.com/microsoft/MIDI/issues/1146)). The Launchpad MK2 does not need Novation's driver:
+Windows 11 has a new MIDI system. It can throw away every press from a device that runs on its maker's own driver, while the lights keep working ([Microsoft's report](https://github.com/microsoft/MIDI/issues/1146)). This is known to happen with Novation USB Midi 2.29.0.77 on Windows 11 26H2, and uninstalling that driver fixes it. The Launchpad MK2 works without it:
 
 1. Open **Settings > Apps > Installed apps** and search for Novation.
 2. Uninstall **Novation USB Midi**. Other Novation gear can still need it, for example the first Launchpad from 2009.
