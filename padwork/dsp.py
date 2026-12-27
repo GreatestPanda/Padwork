@@ -63,6 +63,21 @@ def melbank(n_fft, bands, lo=30.0, hi=18000.0):
     return _mel[key]
 
 
+def loudness(x, n, hop, B, block=3000):
+    """what the filters B hear over time: (bands, frames), frame t centred on sample t*hop. The same as B @ (|stft|^2 of both
+    channels), but it goes through the song in stretches, so a long one does not fill the memory."""
+    frames, half = 1 + int(np.ceil(x.shape[-1] / hop)), n // 2
+    out = np.zeros((len(B), frames), 'f4')
+    for a in range(0, frames, block):
+        b = min(frames, a + block)
+        i, j = a * hop - half, (b - 1) * hop - half + n
+        y = np.pad(x[..., max(0, i):max(0, min(j, x.shape[-1]))], [(0, 0)] * (x.ndim - 1) + [(max(0, -i), max(0, j - max(x.shape[-1], 0)))])
+        f = np.lib.stride_tricks.sliding_window_view(y, n, axis=-1)[..., ::hop, :][..., :b - a, :]
+        P = np.abs(sfft.rfft(f * window(n), axis=-1, workers=-1)) ** 2
+        out[:, a:b] = B @ P.reshape(-1, b - a, n // 2 + 1).sum(0).T
+    return out
+
+
 def power(x):
     return float(np.mean(np.square(x), dtype='f8')) if np.size(x) else 0.0
 
@@ -90,8 +105,7 @@ def envelope(x, ms=3.0):
 
 def onsets(x, min_gap=0.03, sens=1.0, n=1024, hop=128):
     """Finds where things start. Returns (sample positions, strengths)."""
-    S = np.abs(stft(x, n, hop)) ** 2
-    E = melbank(n, 40) @ S.sum(0)
+    E = loudness(x, n, hop, melbank(n, 40))
     ref = np.percentile(E.max(0), 99.5) + 1e-12
     L = (E / ref) ** 0.25
     L[E < ref * 1e-6] = (1e-6) ** 0.25

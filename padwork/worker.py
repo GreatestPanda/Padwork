@@ -114,7 +114,7 @@ def _place(folder, song):
 
 
 def run(a, t0):
-    from . import layers, library
+    from . import layers, library, words
     from .audiofile import load
     from .board import safe
     from .dsp import SR
@@ -136,6 +136,23 @@ def run(a, t0):
     missing = any(not os.path.exists(os.path.join(models, m[0])) for m in layers.MODELS.values())
     if missing:
         layers.fetch(models, lambda f, s: say(step=s, done=0.0, download=round(f, 4)))
+    lyrics, wordless = os.path.join(data, 'lyrics'), []
+
+    def fetch():
+        if not words.there(lyrics):
+            words.fetch(lyrics, lambda f, s: say(step=s, download=round(f, 4)))
+
+    def reader():                                           # only opened for a song that has a voice
+        try:
+            fetch()
+            return words.Reader(lyrics)
+        except Exception:
+            wordless.append(1)
+            raise
+    try:
+        fetch()                                             # right away, while somebody is there who can check the internet connection
+    except Exception:                                       # without it the song only lacks its words, and there is another try later
+        traceback.print_exc()
     dev, dname = (a.device, a.device) if a.device else layers.pick_device()
     A, B, C = 0.80, 0.14, 0.06                              # rough share of the time each stage takes on a processor
     if dev == 'cuda':
@@ -157,51 +174,42 @@ def run(a, t0):
         L = layers.split(mix, models, tell, quick=a.quick, device='cpu', keep=work)
     pieces = L.pop('pieces')
     build(mix, L, folder, dict(title=title, artist=artist, source=os.path.abspath(a.song), quick=a.quick, device=dname), library.FOLDER,
-          a.samples, t0, A, B, C)
-    shutil.rmtree(pieces, ignore_errors=True)
+          a.samples, t0, A, B, C, reader)
+    if wordless:                                            # what is done already stays, so the second time is quick
+        say(note='The lyrics reader could not be loaded, so this song has no words yet. Check the internet connection and add the song again. '
+                 'That only takes a few minutes, because the song is split already.')
+    else:
+        shutil.rmtree(pieces, ignore_errors=True)
 
 
-def build(mix, L, folder, about, lib, own, t0, A=0.8, B=0.14, C=0.06):
+def build(mix, L, folder, about, lib, own, t0, A=0.8, B=0.14, C=0.06, reader=None):
     """from layers to a finished board on disk"""
     from . import library, song
-    from .board import save
+    from .board import colour, save
     from .dsp import SR, db, power
     n = mix.shape[1]
-    sounds = song.take_apart(mix, L, lambda f, text: say(step=text, done=round(0.01 + 0.98 * (A + B * f), 4)))
-    say(step='Checking every sound against the song', done=round(0.01 + 0.98 * (A + 0.93 * B), 4))
+    sounds = song.take_apart(mix, L, lambda f, text: say(step=text, done=round(0.01 + 0.98 * (A + B * f), 4)), reader)
+    say(step='Cutting the song into its pieces', done=round(0.01 + 0.98 * (A + 0.97 * B), 4))
     sounds = song.finish(sounds, L, mix)
     if not sounds:
         raise RuntimeError('No separate sounds were found in this song.')
-    ch = song.whole_chords(song.chords(sounds), sounds, L, mix)
     versions, tones = {}, {}
     if os.path.isdir(lib) or own:
         say(step='Comparing with the sample library', done=round(0.01 + 0.98 * (A + B), 4))
         versions, tones = song.compare(sounds, library.Library(lib, own),
                                        lambda f: say(step='Comparing with the sample library', done=round(0.01 + 0.98 * (A + B + C * 0.8 * f), 4)))
-    say(step='Rebuilding the song from its sounds', done=0.97)
-    Y = song.rebuild(sounds, n)
-    names = [l for l in song.ORDER if any(c['layer'] == l for c in sounds)]
-    src = {'Drums': L['drums'], 'Bass': L['bass'], 'Vocals': L['lead'], 'Backing vocals': L['back']}
-    per = []
-    inst = [l for l in names if l not in src]
-    for l in names:
-        ref = src.get(l) if l in src else L['rest']
-        got = song.rebuild(sounds, n, [l] if l in src else inst)
-        per.append(dict(name=l, colour=COL(song, sounds, l), sounds=sum(c['layer'] == l for c in sounds), covered=round(100 * song.explained(ref, got))))
-    info = dict(about, length=round(n / SR, 3), tempo=song.tempo(mix, sounds), covered=round(100 * song.explained(mix, Y)), layers=per,
+    say(step='Putting the song together again', done=0.97)
+    pools, Y = song.pack(sounds, mix)
+    main = [c for c in sounds if not c.get('fine')]
+    per = [dict(name=l, colour=[1, .30, 0] if l == 'Drums' else colour(dict(layer=l)), sounds=sum(c['layer'] == l for c in main),
+                fine=sum(c['layer'] == l for c in sounds) - sum(c['layer'] == l for c in main)) for l in song.ORDER if any(c['layer'] == l for c in main)]
+    info = dict(about, length=round(n / SR, 3), tempo=song.tempo(mix, main), covered=round(100 * song.explained(mix, Y)), layers=per,
                 instruments=tones, minutes=round((time.time() - t0) / 60, 1))
     say(step='Saving the board', done=0.985)
-    stems = {'Original': mix, 'Drums': L['drums'], 'Bass': L['bass'], 'Vocals': L['vocals'], 'Instruments': L['rest'], 'Left over': mix - Y}
-    quiet = lambda x: db(power(x) / (power(mix) + 1e-12)) < -45
-    stems = {k: (None if x is None or (k not in ('Original', 'Left over') and quiet(x)) else x) for k, x in stems.items()}
-    folder = save(folder, sounds, ch, info, stems, versions)
-    say(step='Done', done=1.0, folder=folder, covered=info['covered'], sounds=len(sounds), minutes=info['minutes'])
-
-
-def COL(song, sounds, l):
-    from .board import colour
-    c = next(c for c in sounds if c['layer'] == l)
-    return [1, .30, 0] if l == 'Drums' else colour(dict(c, part=None))
+    stems = {'Original': mix, 'Drums': L['drums'], 'Bass': L['bass'], 'Vocals': L['vocals'], **L['families'], 'Left over': mix - Y}
+    stems = {k: x for k, x in stems.items() if k in ('Original', 'Left over') or db(power(x) / (power(mix) + 1e-12)) > -45}
+    folder = save(folder, sounds, pools, info, stems, versions)
+    say(step='Done', done=1.0, folder=folder, covered=info['covered'], sounds=len(main), minutes=info['minutes'])
 
 
 if __name__ == '__main__':

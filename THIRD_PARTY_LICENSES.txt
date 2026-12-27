@@ -613,3 +613,15 @@ License:
  WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
  OTHER DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+Parakeet TDT 0.6B v3, the lyrics reader (not included here: Padwork downloads it
+with your first song)
+==============================================================================
+
+Copyright NVIDIA Corporation, https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3
+Creative Commons Attribution 4.0 International: https://creativecommons.org/licenses/by/4.0/
+
+Padwork uses it as it was turned into an 8 bit ONNX model by the sherpa-onnx project
+(Copyright Xiaomi Corporation and contributors, Apache License 2.0, printed above
+under Basic Pitch): https://github.com/k2-fsa/sherpa-onnx

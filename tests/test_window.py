@@ -18,7 +18,7 @@ import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
-from padwork import app as A, look, pc  # noqa: E402
+from padwork import app as A, engine as eng, look, pc  # noqa: E402
 
 BOARDS = os.path.join(HOME, 'boards')
 app = QApplication.instance() or QApplication([])
@@ -117,9 +117,32 @@ class Window(unittest.TestCase):
         bass = self.pads(lambda t: t[-1] == 'Bass')
         self.assertTrue(bass)
         self.assertLess(max(w.engine.leds()[i].max() for i in bass), 16, 'a layer that is off stays dark')
-        a = len(w.board.events())
-        w._chords('Keys', False)
-        self.assertGreater(len(w.board.events()), a, 'single notes are more events than chords')
+        for l in sorted(w.board.finer):
+            a, pads = w.board.events(), [p['pads'] for p in w.board.pages()]
+            w.lay[l].ch.b['fine'].click()
+            self.assertNotEqual(w.board.events(), a, f'{l}: single notes or words are other events than chords or lines')
+            self.assertNotEqual(pads, [p['pads'] for p in w.board.pages()], 'and they get pads of their own')
+            w.lay[l].ch.b['whole'].click()
+            self.assertEqual(w.board.events(), a)
+
+    def test_lyrics(self):
+        """the robot in the demo song sings four lines twice; the pads say what it sings"""
+        w = self.w
+        S = [s for s in w.board.sounds if s['layer'] == 'Vocals' and not s.get('fine')]
+        self.assertTrue(any(s['plays'] == 2 for s in S), 'a line that comes back is one pad')
+        self.assertTrue(any('song' in s['name'].lower() for s in S))
+        shown = ' '.join(' '.join(q['label']) for q in w.pads.items if q).lower()
+        self.assertIn('take the', shown)
+
+    def test_the_pads_are_the_song(self):
+        """played by the window's own engine, a board has to be the recording again"""
+        w = self.w
+        x = sf.read(os.path.join(w.board.folder, 'layers', 'Original.flac'), dtype='float32')[0].T
+        w.engine.L.pw_audio_stop(w.engine.e)
+        w.engine.send(eng.MASTER, 0, .4)
+        w.engine.send(eng.PLAY)
+        y = w.engine.render(x.shape[1]) / .4
+        self.assertGreater(10 * np.log10((x ** 2).sum() / ((x - y) ** 2).sum()), 50)
 
     def test_recording(self):
         w = self.w
@@ -142,9 +165,9 @@ class Window(unittest.TestCase):
 
     def test_remembers_changes(self):
         w = self.w
-        i = next(s['id'] for s in w.board.sounds if 'repaired' in s)
+        i = next(s['id'] for s in w.board.sounds if 'library' in s)
         w.pick(i)
-        for v in ('library', 'repaired', 'song'):
+        for v in ('library', 'song'):
             w._version(i, v)
         w._rename(i, 'My sound: "x"/1')
         w._layer('Bass', 'you')
@@ -244,6 +267,27 @@ class Window(unittest.TestCase):
         shutil.copytree(os.path.join(BOARDS, 'Demo groove'), os.path.join(BOARDS, 'From another computer'))
         run(2.6)
         self.assertEqual(len(w.boards), n + 1)
+
+    def test_an_older_demo_is_renewed(self):
+        """after an update the demo has the new sound, but keeps its place and what was recorded with it; nobody's own boards change"""
+        self.w.close()
+        for name, source in (('Demo groove', ''), ('My song', 'C:/my song.mp3')):
+            f = os.path.join(BOARDS, name)
+            shutil.rmtree(f, ignore_errors=True)
+            os.makedirs(os.path.join(f, 'sounds'))
+            os.makedirs(os.path.join(f, 'takes'))
+            open(os.path.join(f, 'takes', 'mine.txt'), 'w').close()
+            with open(os.path.join(f, 'board.json'), 'w') as g:
+                json.dump(dict(format='padwork-board', version=1, title=name, artist='', length=1.0, covered=50, layers=[], sounds=[], events=[], pages=[], source=source), g)
+        os.utime(os.path.join(BOARDS, 'Demo groove', 'sounds'), (1e9, 1e9))
+        self.w = w = A.Window(silent=True)
+        self.ready()
+        with open(os.path.join(BOARDS, 'Demo groove', 'board.json'), encoding='utf-8') as g:
+            self.assertEqual(json.load(g)['version'], 2)
+        self.assertTrue(os.path.exists(os.path.join(BOARDS, 'Demo groove', 'takes', 'mine.txt')))
+        with open(os.path.join(BOARDS, 'My song', 'board.json'), encoding='utf-8') as g:
+            self.assertEqual(json.load(g)['version'], 1)
+        self.assertEqual([os.path.basename(b['folder']) for b in w.boards], ['My song', 'Demo groove'])
 
 
 def tearDownModule():

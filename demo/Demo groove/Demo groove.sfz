@@ -2,78 +2,174 @@
 <global> ampeg_release=0.06
 
 // Kick
-<region> sample=sounds\001 Kick.wav key=0 pitch_keycenter=0 volume=-6.49 amp_veltrack=80 loop_mode=one_shot
+<region> sample=sounds\001 Kick.flac key=0 pitch_keycenter=0 volume=-6.41 amp_veltrack=80 loop_mode=one_shot
 // Snare
-<region> sample=sounds\002 Snare.wav key=1 pitch_keycenter=1 volume=-5.38 amp_veltrack=80 loop_mode=one_shot
+<region> sample=sounds\002 Snare.flac key=1 pitch_keycenter=1 volume=-4.31 amp_veltrack=80 loop_mode=one_shot
 // Closed hat 1
-<region> sample=sounds\003 Closed hat 1.wav key=2 pitch_keycenter=2 volume=-6.05 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
-// Tom 2
-<region> sample=sounds\repaired\004 Tom 2.wav key=3 pitch_keycenter=3 volume=-9.60 amp_veltrack=80 loop_mode=one_shot
-// Tom 3
-<region> sample=sounds\repaired\005 Tom 3.wav key=4 pitch_keycenter=4 volume=-17.17 amp_veltrack=80 loop_mode=one_shot
+<region> sample=sounds\003 Closed hat 1.flac key=2 pitch_keycenter=2 volume=-5.50 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
 // Tom 1
-<region> sample=sounds\repaired\006 Tom 1.wav key=5 pitch_keycenter=5 volume=-11.91 amp_veltrack=80 loop_mode=one_shot
+<region> sample=sounds\004 Tom 1.flac key=3 pitch_keycenter=3 volume=-8.70 amp_veltrack=80 loop_mode=one_shot
 // Open hat 1
-<region> sample=sounds\007 Open hat 1.wav key=6 pitch_keycenter=6 volume=-9.51 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
-// Open hat 2
-<region> sample=sounds\008 Open hat 2.wav key=7 pitch_keycenter=7 volume=-9.19 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
-// Open hat 3
-<region> sample=sounds\009 Open hat 3.wav key=8 pitch_keycenter=8 volume=-13.68 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+<region> sample=sounds\005 Open hat 1.flac key=4 pitch_keycenter=4 volume=-9.25 amp_veltrack=80 loop_mode=one_shot group=1 off_by=1
+// Tom 2
+<region> sample=sounds\006 Tom 2.flac key=5 pitch_keycenter=5 volume=-10.38 amp_veltrack=80 loop_mode=one_shot
 // Percussion
-<region> sample=sounds\repaired\010 Percussion.wav key=9 pitch_keycenter=9 volume=-22.98 amp_veltrack=80 loop_mode=one_shot
+<region> sample=sounds\007 Percussion.flac key=6 pitch_keycenter=6 volume=-22.35 amp_veltrack=80 loop_mode=one_shot
 // Bass C2
-<region> sample=sounds\011 Bass C2.wav key=10 pitch_keycenter=10 volume=-9.13 amp_veltrack=80
+<region> sample=sounds\008 Bass C2.flac key=7 pitch_keycenter=7 volume=-7.89 amp_veltrack=80
 // Bass F1
-<region> sample=sounds\012 Bass F1.wav key=11 pitch_keycenter=11 volume=-9.40 amp_veltrack=80
+<region> sample=sounds\009 Bass F1.flac key=8 pitch_keycenter=8 volume=-7.77 amp_veltrack=80
 // Bass A1
-<region> sample=sounds\013 Bass A1.wav key=12 pitch_keycenter=12 volume=-8.64 amp_veltrack=80
+<region> sample=sounds\010 Bass A1.flac key=9 pitch_keycenter=9 volume=-8.51 amp_veltrack=80
 // Bass G1
-<region> sample=sounds\014 Bass G1.wav key=13 pitch_keycenter=13 volume=-9.94 amp_veltrack=80
+<region> sample=sounds\011 Bass G1.flac key=10 pitch_keycenter=10 volume=-7.85 amp_veltrack=80
 // Bass G2
-<region> sample=sounds\015 Bass G2.wav key=14 pitch_keycenter=14 volume=-9.60 amp_veltrack=80
-// Bass A2
-<region> sample=sounds\016 Bass A2.wav key=15 pitch_keycenter=15 volume=-10.03 amp_veltrack=80
-// Bass F2
-<region> sample=sounds\017 Bass F2.wav key=16 pitch_keycenter=16 volume=-9.44 amp_veltrack=80
+<region> sample=sounds\012 Bass G2.flac key=11 pitch_keycenter=11 volume=-8.05 amp_veltrack=80
 // Bass E2
-<region> sample=sounds\018 Bass E2.wav key=17 pitch_keycenter=17 volume=-8.37 amp_veltrack=80
+<region> sample=sounds\013 Bass E2.flac key=12 pitch_keycenter=12 volume=-7.50 amp_veltrack=80
+// Bass F2
+<region> sample=sounds\014 Bass F2.flac key=13 pitch_keycenter=13 volume=-8.05 amp_veltrack=80
+// Bass A2
+<region> sample=sounds\015 Bass A2.flac key=14 pitch_keycenter=14 volume=-8.12 amp_veltrack=80
 // Bass D2
-<region> sample=sounds\019 Bass D2.wav key=18 pitch_keycenter=18 volume=-9.01 amp_veltrack=80
+<region> sample=sounds\016 Bass D2.flac key=15 pitch_keycenter=15 volume=-8.30 amp_veltrack=80
 // Bass C3
-<region> sample=sounds\020 Bass C3.wav key=19 pitch_keycenter=19 volume=-10.74 amp_veltrack=80
+<region> sample=sounds\017 Bass C3.flac key=16 pitch_keycenter=16 volume=-7.92 amp_veltrack=80
+// Keys F
+<region> sample=sounds\018 Keys F.flac key=17 pitch_keycenter=17 volume=-7.54 amp_veltrack=80 loop_mode=one_shot
+// Keys Am
+<region> sample=sounds\019 Keys Am.flac key=18 pitch_keycenter=18 volume=-6.78 amp_veltrack=80 loop_mode=one_shot
+// Keys G
+<region> sample=sounds\020 Keys G.flac key=19 pitch_keycenter=19 volume=-8.49 amp_veltrack=80 loop_mode=one_shot
+// Keys C
+<region> sample=sounds\021 Keys C.flac key=20 pitch_keycenter=20 volume=-10.02 amp_veltrack=80 loop_mode=one_shot
+// Keys C (2)
+<region> sample=sounds\022 Keys C (2).flac key=21 pitch_keycenter=21 volume=-8.94 amp_veltrack=80 loop_mode=one_shot
+// Keys C (3)
+<region> sample=sounds\023 Keys C (3).flac key=22 pitch_keycenter=22 volume=-8.68 amp_veltrack=80 loop_mode=one_shot
+// Keys G (2)
+<region> sample=sounds\024 Keys G (2).flac key=23 pitch_keycenter=23 volume=-8.36 amp_veltrack=80 loop_mode=one_shot
+// Keys C6
+<region> sample=sounds\025 Keys C6.flac key=24 pitch_keycenter=24 volume=-9.17 amp_veltrack=80 loop_mode=one_shot
+// Keys Am3rd
+<region> sample=sounds\026 Keys Am3rd.flac key=25 pitch_keycenter=25 volume=-8.06 amp_veltrack=80 loop_mode=one_shot
+// Keys G3rd
+<region> sample=sounds\027 Keys G3rd.flac key=26 pitch_keycenter=26 volume=-8.40 amp_veltrack=80 loop_mode=one_shot
+// Keys G (3)
+<region> sample=sounds\028 Keys G (3).flac key=27 pitch_keycenter=27 volume=-8.57 amp_veltrack=80 loop_mode=one_shot
+// Keys F (2)
+<region> sample=sounds\029 Keys F (2).flac key=28 pitch_keycenter=28 volume=-9.32 amp_veltrack=80 loop_mode=one_shot
+// Keys F (3)
+<region> sample=sounds\030 Keys F (3).flac key=29 pitch_keycenter=29 volume=-9.92 amp_veltrack=80 loop_mode=one_shot
+// Synth E5
+<region> sample=sounds\031 Synth E5.flac key=30 pitch_keycenter=30 volume=-12.85 amp_veltrack=80
+// Synth C5
+<region> sample=sounds\032 Synth C5.flac key=31 pitch_keycenter=31 volume=-14.20 amp_veltrack=80
+// Synth G5
+<region> sample=sounds\033 Synth G5.flac key=32 pitch_keycenter=32 volume=-12.56 amp_veltrack=80
+// Synth D5
+<region> sample=sounds\034 Synth D5.flac key=33 pitch_keycenter=33 volume=-12.99 amp_veltrack=80
+// Synth A5
+<region> sample=sounds\035 Synth A5.flac key=34 pitch_keycenter=34 volume=-15.51 amp_veltrack=80
+// Synth F5
+<region> sample=sounds\036 Synth F5.flac key=35 pitch_keycenter=35 volume=-15.55 amp_veltrack=80
+// Synth B4
+<region> sample=sounds\037 Synth B4.flac key=36 pitch_keycenter=36 volume=-15.34 amp_veltrack=80
+// Synth G octave
+<region> sample=sounds\038 Synth G octave.flac key=37 pitch_keycenter=37 volume=-14.19 amp_veltrack=80 loop_mode=one_shot
+// Synth A4
+<region> sample=sounds\039 Synth A4.flac key=38 pitch_keycenter=38 volume=-14.92 amp_veltrack=80
+// Synth Dmadd9
+<region> sample=sounds\040 Synth Dmadd9.flac key=39 pitch_keycenter=39 volume=-16.11 amp_veltrack=80 loop_mode=one_shot
+// Synth Gm7
+<region> sample=sounds\041 Synth Gm7.flac key=40 pitch_keycenter=40 volume=-15.07 amp_veltrack=80 loop_mode=one_shot
+// You can play it now
+<region> sample=sounds\042 You can play it now.flac key=41 pitch_keycenter=41 volume=-5.67 amp_veltrack=80 loop_mode=one_shot
+// Take the song apart
+<region> sample=sounds\043 Take the song apart.flac key=42 pitch_keycenter=42 volume=-5.05 amp_veltrack=80 loop_mode=one_shot
+// Play it with your hands
+<region> sample=sounds\044 Play it with your hands.flac key=43 pitch_keycenter=43 volume=-5.29 amp_veltrack=80 loop_mode=one_shot
+// Put it back your way
+<region> sample=sounds\045 Put it back your way.flac key=44 pitch_keycenter=44 volume=-5.34 amp_veltrack=80 loop_mode=one_shot
+// Now it is your turn
+<region> sample=sounds\046 Now it is your turn.flac key=45 pitch_keycenter=45 volume=-5.27 amp_veltrack=80 loop_mode=one_shot
 // Keys C4
-<region> sample=sounds\021 Keys C4.wav key=20 pitch_keycenter=20 volume=-18.75 amp_veltrack=80
+<region> sample=sounds\single\047 Keys C4.flac key=46 pitch_keycenter=46 volume=-18.92 amp_veltrack=80
 // Keys E4
-<region> sample=sounds\022 Keys E4.wav key=21 pitch_keycenter=21 volume=-19.42 amp_veltrack=80
-// Keys A3
-<region> sample=sounds\repaired\023 Keys A3.wav key=22 pitch_keycenter=22 volume=-15.48 amp_veltrack=80
+<region> sample=sounds\single\048 Keys E4.flac key=47 pitch_keycenter=47 volume=-14.64 amp_veltrack=80
 // Keys G4
-<region> sample=sounds\repaired\024 Keys G4.wav key=23 pitch_keycenter=23 volume=-16.93 amp_veltrack=80
-// Keys G3
-<region> sample=sounds\repaired\025 Keys G3.wav key=24 pitch_keycenter=24 volume=-18.37 amp_veltrack=80
-// Keys F4
-<region> sample=sounds\026 Keys F4.wav key=25 pitch_keycenter=25 volume=-19.59 amp_veltrack=80
-// Keys B3
-<region> sample=sounds\repaired\027 Keys B3.wav key=26 pitch_keycenter=26 volume=-17.71 amp_veltrack=80
-// Keys C5
-<region> sample=sounds\028 Keys C5.wav key=27 pitch_keycenter=27 volume=-12.10 amp_veltrack=80
-// Keys A5
-<region> sample=sounds\029 Keys A5.wav key=28 pitch_keycenter=28 volume=-11.13 amp_veltrack=80
-// Keys D4
-<region> sample=sounds\030 Keys D4.wav key=29 pitch_keycenter=29 volume=-20.18 amp_veltrack=80
-// Keys E5
-<region> sample=sounds\031 Keys E5.wav key=30 pitch_keycenter=30 volume=-10.35 amp_veltrack=80
-// Keys G5
-<region> sample=sounds\032 Keys G5.wav key=31 pitch_keycenter=31 volume=-11.13 amp_veltrack=80
+<region> sample=sounds\single\049 Keys G4.flac key=48 pitch_keycenter=48 volume=-15.61 amp_veltrack=80
 // Keys A4
-<region> sample=sounds\repaired\033 Keys A4.wav key=32 pitch_keycenter=32 volume=-16.48 amp_veltrack=80
+<region> sample=sounds\single\050 Keys A4.flac key=49 pitch_keycenter=49 volume=-14.26 amp_veltrack=80
+// Keys G3
+<region> sample=sounds\single\051 Keys G3.flac key=50 pitch_keycenter=50 volume=-8.73 amp_veltrack=80
+// Keys A3
+<region> sample=sounds\single\052 Keys A3.flac key=51 pitch_keycenter=51 volume=-16.49 amp_veltrack=80
+// Keys F4
+<region> sample=sounds\single\053 Keys F4.flac key=52 pitch_keycenter=52 volume=-17.74 amp_veltrack=80
+// Keys B3
+<region> sample=sounds\single\054 Keys B3.flac key=53 pitch_keycenter=53 volume=-17.63 amp_veltrack=80
+// Keys D4
+<region> sample=sounds\single\055 Keys D4.flac key=54 pitch_keycenter=54 volume=-19.39 amp_veltrack=80
+// Keys A5
+<region> sample=sounds\single\056 Keys A5.flac key=55 pitch_keycenter=55 volume=-11.62 amp_veltrack=80
+// Keys C5
+<region> sample=sounds\single\057 Keys C5.flac key=56 pitch_keycenter=56 volume=-13.80 amp_veltrack=80
+// Keys E5
+<region> sample=sounds\single\058 Keys E5.flac key=57 pitch_keycenter=57 volume=-15.63 amp_veltrack=80
+// Keys G5
+<region> sample=sounds\single\059 Keys G5.flac key=58 pitch_keycenter=58 volume=-18.66 amp_veltrack=80
 // Keys D5
-<region> sample=sounds\034 Keys D5.wav key=33 pitch_keycenter=33 volume=-10.96 amp_veltrack=80
+<region> sample=sounds\single\060 Keys D5.flac key=59 pitch_keycenter=59 volume=-20.68 amp_veltrack=80
 // Keys F5
-<region> sample=sounds\035 Keys F5.wav key=34 pitch_keycenter=34 volume=-10.29 amp_veltrack=80
-// Keys B4
-<region> sample=sounds\036 Keys B4.wav key=35 pitch_keycenter=35 volume=-12.36 amp_veltrack=80
-// Keys C3
-<region> sample=sounds\repaired\037 Keys C3.wav key=36 pitch_keycenter=36 volume=-14.44 amp_veltrack=80
-// Keys B5
-<region> sample=sounds\repaired\038 Keys B5.wav key=37 pitch_keycenter=37 volume=-22.11 amp_veltrack=80
+<region> sample=sounds\single\061 Keys F5.flac key=60 pitch_keycenter=60 volume=-13.54 amp_veltrack=80
+// Synth C5
+<region> sample=sounds\single\062 Synth C5.flac key=61 pitch_keycenter=61 volume=-14.28 amp_veltrack=80
+// Synth E5
+<region> sample=sounds\single\063 Synth E5.flac key=62 pitch_keycenter=62 volume=-13.25 amp_veltrack=80
+// Synth G5
+<region> sample=sounds\single\064 Synth G5.flac key=63 pitch_keycenter=63 volume=-13.55 amp_veltrack=80
+// Synth A5
+<region> sample=sounds\single\065 Synth A5.flac key=64 pitch_keycenter=64 volume=-15.53 amp_veltrack=80
+// Synth D5
+<region> sample=sounds\single\066 Synth D5.flac key=65 pitch_keycenter=65 volume=-13.65 amp_veltrack=80
+// Synth F5
+<region> sample=sounds\single\067 Synth F5.flac key=66 pitch_keycenter=66 volume=-15.55 amp_veltrack=80
+// Synth B4
+<region> sample=sounds\single\068 Synth B4.flac key=67 pitch_keycenter=67 volume=-15.42 amp_veltrack=80
+// Synth A4
+<region> sample=sounds\single\069 Synth A4.flac key=68 pitch_keycenter=68 volume=-16.34 amp_veltrack=80
+// Synth G4
+<region> sample=sounds\single\070 Synth G4.flac key=69 pitch_keycenter=69 volume=-16.93 amp_veltrack=80
+// Play
+<region> sample=sounds\single\071 Play.flac key=70 pitch_keycenter=70 volume=-5.29 amp_veltrack=80 loop_mode=one_shot
+// it
+<region> sample=sounds\single\072 it.flac key=71 pitch_keycenter=71 volume=-5.27 amp_veltrack=80 loop_mode=one_shot
+// your
+<region> sample=sounds\single\073 your.flac key=72 pitch_keycenter=72 volume=-7.16 amp_veltrack=80 loop_mode=one_shot
+// apart
+<region> sample=sounds\single\074 apart.flac key=73 pitch_keycenter=73 volume=-6.49 amp_veltrack=80 loop_mode=one_shot
+// back
+<region> sample=sounds\single\075 back.flac key=74 pitch_keycenter=74 volume=-9.31 amp_veltrack=80 loop_mode=one_shot
+// song
+<region> sample=sounds\single\076 song.flac key=75 pitch_keycenter=75 volume=-5.05 amp_veltrack=80 loop_mode=one_shot
+// the
+<region> sample=sounds\single\077 the.flac key=76 pitch_keycenter=76 volume=-5.61 amp_veltrack=80 loop_mode=one_shot
+// Take
+<region> sample=sounds\single\078 Take.flac key=77 pitch_keycenter=77 volume=-5.56 amp_veltrack=80 loop_mode=one_shot
+// Put
+<region> sample=sounds\single\079 Put.flac key=78 pitch_keycenter=78 volume=-5.35 amp_veltrack=80 loop_mode=one_shot
+// with
+<region> sample=sounds\single\080 with.flac key=79 pitch_keycenter=79 volume=-8.79 amp_veltrack=80 loop_mode=one_shot
+// can
+<region> sample=sounds\single\081 can.flac key=80 pitch_keycenter=80 volume=-8.56 amp_veltrack=80 loop_mode=one_shot
+// is
+<region> sample=sounds\single\082 is.flac key=81 pitch_keycenter=81 volume=-8.26 amp_veltrack=80 loop_mode=one_shot
+// hands
+<region> sample=sounds\single\083 hands.flac key=82 pitch_keycenter=82 volume=-16.77 amp_veltrack=80 loop_mode=one_shot
+// You
+<region> sample=sounds\single\084 You.flac key=83 pitch_keycenter=83 volume=-10.42 amp_veltrack=80 loop_mode=one_shot
+// turn
+<region> sample=sounds\single\085 turn.flac key=84 pitch_keycenter=84 volume=-16.74 amp_veltrack=80 loop_mode=one_shot
+// now
+<region> sample=sounds\single\086 now.flac key=85 pitch_keycenter=85 volume=-15.51 amp_veltrack=80 loop_mode=one_shot

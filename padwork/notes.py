@@ -1,15 +1,12 @@
-"""Pulls single notes out of the pitched layers (bass, guitar, keys, strings, synths...): which notes are played,
-when, for how long, and one clean copy of each."""
+"""Single notes in the layers with an instrument: which ones are played, when, and how much of every pitch and moment
+belongs to each of them."""
 import os
 import numpy as np
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
 from scipy.signal import resample_poly
-from .dsp import SR, db, envelope, fades, istft, stft
-from .repeats import (H, N, Source, align, bridged, capped, ceiling, combine, cut,
-                      same_pieces, spread, useful_length)
+from .dsp import SR, db, istft, stft
 
 BIG, HOP = 4096, 1024
-LOW = 0.5                                                   # share of a held note's quietest repeats to pass over (see ceiling)
 TAIL = 1.4                                                  # seconds a note may ring on after it is let go
 _net = None
 
@@ -38,6 +35,13 @@ def _run_net(y):
 
 
 FRAME = 256 / 22050.0
+
+
+def heard(x):
+    """how surely every piano key sounds at every moment (frames of 11.6 ms, 88 keys from A0)"""
+    m = resample_poly(x.mean(0), 1, 2).astype('f4')
+    pk = np.abs(m).max()
+    return _run_net(m / pk * 0.8)[0] if pk > 1e-5 else np.zeros((1, 88), 'f4')
 
 
 def transcribe(x, lo=28, hi=100, on=0.5, hold=0.3, shortest=5, one=False):
@@ -239,6 +243,24 @@ def _believable(W, keys, plan):
                         W[a:b, i] *= np.exp(most - amp[i, h])
 
 
+class Model:
+    """what unmix found out: the overtones of every pitch, how loud each one is at every moment, and the attack noise"""
+
+    def __init__(self, notes, span, W, HW, A, HA):
+        self.notes, self.span, self.W, self.HW, self.A, self.HA = notes, span, W, HW, A, HA
+
+    def __len__(self):
+        return len(self.span)
+
+    def __getitem__(self, k):
+        """first frame, last frame, and this note's own part of every pitch and moment (as power)"""
+        i, a, b = self.span[k]
+        return a, b, (np.outer(self.W[:, i], self.HW[i, a:b]) + np.outer(self.A[:, i], self.HA[i, a:b])) ** 2
+
+    def __iter__(self):
+        return (self[k] for k in range(len(self)))
+
+
 def unmix(x, notes, shares=None, iters=40):
     """Models the layer as notes with overtones (plus a pick/hammer noise at each start, plus a background) and
     works out how much of every pitch at every moment belongs to every note.
@@ -314,43 +336,40 @@ def unmix(x, notes, shares=None, iters=40):
     # energies rather than levels add up when sounds overlap
     ground = (Z @ HZ) ** 2 + 1e-9
     total = ground.copy()
-    model = []
-    for k, (i, a, b) in enumerate(span):
-        m = (np.outer(W[:, i], HW[i, a:b]) + np.outer(A[:, i], HA[i, a:b])) ** 2
-        if shares is not None and shares[k] is not None:
-            m = m * (0.03 + shares[k][:F, a:b])
+    model = Model(notes, span, W, HW, A, HA)
+    for a, b, m in model:
         total[:, a:b] += m
-        model.append((a, b, m))
     return X, total, model, ground / total
 
 
-def _ring(notes, model):
-    """The note finder marks a note as over when it gets quiet, but a string, a bell or a piano with the pedal down is
-    still sounding. The end is moved to where the note's own share of the sound has really died away."""
-    for q, (a, b, m) in zip(notes, model):
-        e = m.sum(0)
-        j = int(np.clip(round(q[1] * SR / HOP) - a, 1, len(e) - 1))
-        top = e[:j + 1].max() + 1e-12
-        while j < len(e) - 1 and top * 10 ** -2.7 < e[j + 1] < 1.35 * e[j]:
-            j += 1
-        q[1] = max(q[1], (a + j) * HOP / SR)
+def active_share(X, total, model, keep):
+    """Shares a layer out among its notes so that nothing is left over: at every pitch and moment the parts add up to one.
+    What belongs to no note in particular (breath, bow, room, a note nobody recognized) goes to the notes that sound at that
+    moment, by their loudness. Only where a layer has sound but hardly any note does it stay behind.
+    keep: the notes that are wanted. Yields note, first frame, last frame, share (freq, time)."""
+    F, T = total.shape
+    keep = sorted(keep)
+    mine = np.zeros((F, T), 'f4')
+    loud = {}
+    for k in keep:
+        a, b, m = model[k]
+        mine[:, a:b] += m
+        loud[k] = m.sum(0)
+    sum_ = np.zeros(T)
+    for k in keep:
+        _, a, b = model.span[k]
+        sum_[a:b] += loud[k]
+    known = uniform_filter1d(mine.sum(0) / (total.sum(0) + 1e-12), 5)
+    trust = np.clip((known - 0.06) / 0.12, 0, 1)            # below this it is another sound, not the rest of a note
+    over = np.maximum(total - mine, 0)
+    for k in keep:
+        _, a, b = model.span[k]
+        w = (loud[k] / (sum_[a:b] + 1e-12) * trust[a:b]).astype('f4')
+        M = np.empty((X.shape[1], b - a), 'f4')
+        M[:F] = (model[k][2] + over[:, a:b] * w) / total[:, a:b]
+        M[F:] = w
+        yield k, a, b, M
 
-
-def _note_audio(X, total, m, start, length):
-    """audio of one note, and audio of what is uncertain about it"""
-    a, b, P = m
-    F = P.shape[0]
-    M = P / total[:, a:b]
-    pad = 2
-    t0 = a - pad
-    Y = np.zeros((2, 2, X.shape[1], b - a + 2 * pad), 'c8')
-    Y[0, :, :F, pad:-pad] = X[:, :F, a:b] * M
-    Y[1, :, :F, pad:-pad] = X[:, :F, a:b] * np.sqrt(np.maximum(M * (1 - M), 0))
-    y = istft(Y, (Y.shape[-1] - 1) * HOP, BIG, HOP)
-    return cut(y, start - t0 * HOP, length)
-
-
-# ---------------------------------------------------------------- one clean copy of every note
 
 NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 name_of = lambda p: f'{NAMES[int(p) % 12]}{int(p) // 12 - 1}'
@@ -364,125 +383,19 @@ def _background(X, share, n):
     return istft(Y, n, BIG, HOP)
 
 
-def extract(x, rest, label=None, longest=4.0, most=24, leftover=False, **how):
-    """x: a pitched layer. rest: everything else in the song (tells us where the splitter may have leaked).
-    label(notes) -> the instrument name of each. Returns sounds like hits.extract does, plus how long each note is held."""
+def single(x, lo=28, hi=100):
+    """The single notes of a layer: a list of [begins, ends (seconds), MIDI number, ...], what unmix found out about them, and
+    how much of the layer they explain (0-1)."""
     n = x.shape[1]
-    # how strict to be was measured on songs with known notes and on real ones: a bass plays one note at a time, so little
-    # can be mistaken for a note there, while real bass guitars give much weaker signs than clean test sounds do
-    notes = check_notes(transcribe(x, **how), x, need=0.12 if how.get('one') else 0.25)
-    if not notes:
-        return ([], x) if leftover else []
-    if how.get('one'):
-        true_octave(notes, x, how.get('lo', 23))
-    X, total, model, back = unmix(x, notes, iters=25)
+    notes = check_notes(transcribe(x, lo=lo, hi=hi), x, need=0.25)
+    if len(notes) < 3:
+        return [], None, None, 0.0
+    X, total, model, back = unmix(x, notes, iters=20)
     # second look: is there a note in what the first model could not explain?
-    extra = [q for q in check_notes(transcribe(_background(X, back, n), **how), x, need=0.5)
+    extra = [q for q in check_notes(transcribe(_background(X, back, n), lo=lo, hi=hi), x, need=0.5)
              if not any(r[2] == q[2] and r[0] - 0.07 < q[0] < r[1] - 0.05 for r in notes)]
     if extra:
         notes = sorted(notes + extra)
-    for q, name in zip(notes, label(notes) if label else [''] * len(notes)):
-        q.append(name)
-    X, total, model, back = unmix(x, notes)
-    _ring(notes, model)
-    groups = {}
-    for k, q in enumerate(notes):
-        groups.setdefault((q[2], q[5]), []).append(k)
-    # the same pitch under two instrument names is only believed if both are common
-    for p in {k[0] for k in groups}:
-        fam = sorted([k for k in groups if k[0] == p], key=lambda k: -len(groups[k]))
-        for k in fam[1:]:
-            if len(groups[k]) < 3 or len(groups[k]) < 0.2 * len(groups[fam[0]]):
-                groups[fam[0]] += groups.pop(k)
-    pre = int(0.025 * SR)
-    for key in list(groups):                                # two instruments can play the same note: tell them apart
-        ks = sorted(groups[key])
-        if len(ks) < 6:
-            continue
-        seg = np.stack([_note_audio(X, total, model[k], int(notes[k][0] * SR) - pre, int(0.16 * SR) + 2 * pre)[0] for k in ks])
-        lab, _ = same_pieces(seg, pre, 0.66, 12)
-        size = np.bincount(lab[lab >= 0], minlength=1)
-        real = [g for g in np.argsort(-size) if size[g] >= max(3, 0.12 * len(ks))]
-        if len(real) < 2 or size[real].sum() < 0.55 * len(ks):
-            continue
-        mid = [np.median(np.abs(np.fft.rfft(seg[lab == g].sum(1), 8192)), 0) for g in real]
-        mid = [m / np.linalg.norm(m) for m in mid]
-        kept = [0]                                          # same tone, only a different start: not a second instrument
-        for g in range(1, len(real)):
-            if max(float(mid[g] @ mid[h]) for h in kept) < 0.93:
-                kept.append(g)
-        if len(kept) < 2:
-            continue
-        spec = np.abs(np.fft.rfft(seg.sum(1), 8192))
-        spec /= np.linalg.norm(spec, axis=1, keepdims=True)
-        to = np.argmax(np.stack([spec @ mid[g] for g in kept], 1), 1)
-        for a, g in enumerate(kept):
-            to[lab == real[g]] = a
-        own = [float(model[k][2].sum()) for k in ks]        # how loud are notes that sit on this one's overtones?
-        over = np.array([db(1e-4 + sum(float(model[j][2].sum()) for j, q in enumerate(notes)
-                                       if abs(q[0] - notes[k][0]) < 0.05 and q[2] - key[0] in (12, 19, 24, 28, 31, 36)) / (z + 1e-9))
-                         for k, z in zip(ks, own)])
-        part = [np.median(over[to == a]) for a in range(len(kept)) if (to == a).any()]
-        if max(part) - min(part) > 7:                       # it only sounds different when another note is on top of it
-            continue
-        groups.pop(key)
-        for a in range(len(kept)):
-            groups[key + (a,)] = [k for k, z in zip(ks, to) if z == a]
-    out = []
-    for (p, fam, *_), ks in groups.items():
-        ks = sorted(ks)
-        if not ks:
-            continue
-        hold = np.array([notes[k][1] - notes[k][0] for k in ks])
-        L = int((min(longest, np.percentile(hold, 95) + 0.35)) * SR)
-        start = np.array([int(notes[k][0] * SR) for k in ks])
-        lead = np.array([float(model[k][2].sum()) for k in ks])
-        clear = np.array([float((model[k][2] ** 2 / total[:, model[k][0]:model[k][1]]).sum()) for k in ks]) / (lead + 1e-9)
-        # exact start: where this note's own loudness climbs
-        A = np.stack([_note_audio(X, total, model[k], s - pre, pre * 2 + int(0.06 * SR)) for k, s in zip(ks, start)])
-        for i in range(len(ks)):
-            e = envelope(A[i, 0], 4)
-            top = int(np.argmax(e))
-            low = e[:top + 1].min()
-            r = np.where(e[:top + 1] <= low + 0.18 * (e[top] - low))[0]
-            start[i] += int(np.clip((r[-1] if len(r) else pre) - pre, -pre, pre))
-        body = np.stack([cut(A[i, 0], 0, A.shape[-1]) for i in range(len(ks))])
-        loud = np.sqrt((body ** 2).sum((1, 2)) + 1e-12)
-        g = np.clip(loud / np.percentile(loud, 90), 0.03, 1.6)
-        room = np.minimum(hold * SR / L, 1)
-        o = np.argsort(-(clear * (0.3 + 0.7 * room) * np.sqrt(np.minimum(g, 1))))[:most]
-        rough = np.stack([_note_audio(X, total, model[ks[i]], start[i] - 60, L + 60) for i in o])
-        y, u = rough[:, 0], rough[:, 1]
-        m = int(0.16 * SR)
-        ref = y[0, :, :m]
-        for reach in (700, 300):                            # line the repeats up on the wave itself
-            sh, rho = align(y[..., :m], ref, reach)
-            for i, j in enumerate(o):
-                if rho[i] > 0.6 and sh[i]:
-                    y[i], u[i] = cut(y[i], int(sh[i]), L + 60), cut(u[i], int(sh[i]), L + 60)
-                    start[j] += int(sh[i])
-            w = np.maximum(rho, 0.05) ** 4 * g[o]
-            ref = (y[..., :m] * w[:, None, None]).sum(0) / (w * g[o]).sum()
-        _, rho = align(y[..., :m], ref, 40)
-        lv = np.clip((y[..., :m] * ref).sum((1, 2)) / ((ref ** 2).sum() + 1e-12), 0.03, 3)
-        g[o] = np.where(rho > 0.7, lv, g[o])                # loudness from the match, where there is one
-        r = np.stack([cut(rest, int(start[i]) - 60, L + 60) for i in o])
-        gg = (g[o] ** 2)[:, None, None]
-        Py = spread(y)
-        own = (Py / gg).mean(0, keepdims=True)
-        t = np.arange(own.shape[-1]) * H
-        held = t[None] < (hold[o] * SR)[:, None] + 0.03 * SR                      # a note says nothing after its end
-        err = (0.6 * spread(u) + 0.004 * spread(r)) / gg + 0.02 * own + 1e-7 * own.max() + np.where(held[:, None], 0, 30.0) * own
-        src = Source(y / g[o][:, None, None], err)
-        S, e, left, exact = combine([src], played=float(np.median(rho)) < 0.6)
-        if len(o) >= 3:
-            S = capped(S, ceiling(Py / gg, held & (g[o] > 0.25)[:, None], LOW))
-        s = istft(bridged(S), L + 60, N, H)
-        L2 = max(int(0.09 * SR), useful_length(s, -46, longest))
-        s = fades(s[:, :L2], 0.0012, min(0.05, L2 / SR / 4))
-        w = body.shape[-1] - pre + 60                       # no two strokes of a real player are the same wave, which makes the combined copy
-        g = g * np.clip(loud / np.sqrt((s[:, :w] ** 2).sum() + 1e-12) / np.maximum(g, 1e-3), 1.0, 1.6)     # a little quiet: undo that
-        out.append(dict(part=fam, pitch=int(p), t=start - 60, g=g, dur=hold, rho=np.ones(len(ks)), s=s, L=L2, left=left, exact=exact, err=2 * e,
-                        clear=float(np.average(clear, weights=lead + 1e-9)), e=float((s ** 2).sum()), n_seen=len(o),
-                        strength=float(np.mean([notes[k][3] for k in ks]))))
-    return (out, _background(X, back, n)) if leftover else out
+        X, total, model, back = unmix(x, notes, iters=30)
+    P = (np.abs(X[:, :len(total)]) ** 2).sum(0)
+    return notes, total, model, float((P * (1 - back)).sum() / (P.sum() + 1e-12))

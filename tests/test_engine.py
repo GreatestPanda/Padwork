@@ -9,7 +9,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from padwork import engine as eng  # noqa: E402
 
-RATE = 48000                                                # the sound card runs at another rate than the sounds (44100)
+RATE = eng.SR
 
 
 def click(n=4410, a=.5):
@@ -26,7 +26,7 @@ def starts(y):
 
 class Engine(unittest.TestCase):
     def setUp(self):
-        self.e = e = eng.Engine(RATE)
+        self.e = e = eng.Engine()
         e.sample(0, click())
         e.sample(1, click(44100 * 2, .3))
         e.slot(0, 1, 1, False, .05, 0, 0, (1, 0, 0))
@@ -110,6 +110,79 @@ class Engine(unittest.TestCase):
         got = e.recorded()
         self.assertEqual([s for _, s, _, _ in got], [0, 1])
         self.near([t for t, _, _, _ in got], [.1, .2], .02)
+
+    def test_pieces_of_a_song_fit_together_again(self):
+        """a recording cut into overlapping pieces on two layers has to come back without any difference"""
+        e, rng, n, F = self.e, np.random.default_rng(1), RATE * 4, 88
+        x = (rng.normal(size=(n, 2)) * 4000).astype('i2')
+        cuts = [0, *np.sort(rng.choice(np.arange(2000, n - 2000, 700), 40, False)), n]
+        up = (np.arange(F) + .5) / F
+        whole, pools, ev = np.zeros((n, 2), 'i4'), ([], []), []
+        for i, (a, b) in enumerate(zip(cuts, cuts[1:])):
+            s, t, k = max(0, a - F // 2), min(n, b + F // 2), i % 2
+            w = np.ones(t - s)
+            w[:F] = up if a else 1
+            w[-F:] = 1 - up if b < n else 1
+            p = np.round(x[s:t] * w[:, None]).astype('i2')
+            whole[s:t] += p
+            ev.append((a, 0, 1.0, k, [(k, s, sum(map(len, pools[k])), len(p))]))
+            pools[k].append(p)
+        for k in (0, 1):
+            e.pool(k, np.concatenate(pools[k]))
+        e.events(ev, n / RATE)
+        e.send(eng.MASTER, 0, .5)                           # below the limiter
+        same = lambda y, a: self.assertLess(np.abs(y * 2 * 32768 - whole[a:a + y.shape[1]].T * (32768 / 32767)).max(), .01)
+        e.send(eng.PLAY)
+        same(e.render(n), 0)
+        e.send(eng.SEEK, 0, 2.5)                            # from the middle: what is already ringing starts there too
+        e.render(1000)
+        same(e.render(20000), int(2.5 * RATE) + 1000)
+        e.send(eng.MUTE, 0, 1)                              # a layer that is switched off and on again
+        e.render(8000)
+        e.send(eng.MUTE, 0, 0)
+        e.render(2000)
+        same(e.render(20000), int(2.5 * RATE) + 31000)
+
+    def test_a_player_on_time_and_late(self):
+        """a pad pressed at the right place plays that place's own piece, also when it comes a little late"""
+        e = self.e
+        x = np.zeros((RATE, 2), 'i2')
+        x[100:20100] = 8000
+        e.pool(0, x)
+        e.events([(RATE, 0, 1.0, 0, [(0, RATE - 100, 0, 30000)]), (2 * RATE, 0, 1.0, 0, [(0, 2 * RATE - 100, 0, 30000)])], 3.0)
+        e.send(eng.ALONG, 1)
+        e.send(eng.AUTO, 0, 0)
+        e.send(eng.PLAY)
+        e.render(int(1.05 * RATE))                          # 50 ms after the first one
+        e.L.pw_midi_in(e.e, 0x90, 81, 127)
+        y = np.abs(e.render(RATE // 2)).max(0)
+        self.assertGreater(y[300], .2, 'it starts at the pad\'s moment, not at the beginning of the piece')
+        self.assertAlmostEqual(np.where(y > .1)[0][-1] / RATE, 20000 / RATE, delta=.01)
+        e.render(int(.2 * RATE))                            # 1.75
+        e.L.pw_midi_in(e.e, 0x90, 81, 127)                  # far too early: just the sound of the pad
+        e.render(RATE)
+        s = e.state()
+        self.assertEqual((s['hits'], s['misses']), (1, 1))
+        self.assertAlmostEqual(s['early'], .05, delta=.01)
+
+    def test_other_sound_cards(self):
+        """most sound cards run at 48000: pitch, loudness and timing have to survive the conversion"""
+        e = self.e
+        for hz, rate in ((440, 48000), (15000, 48000), (440, 96000), (5000, 32000)):
+            t = np.arange(RATE) / RATE
+            e.sample(5, np.repeat(np.sin(2 * np.pi * hz * t)[None], 2, 0).astype('f4') * .4)
+            e.slot(5, 1, 1, False, .05, 0, 0, (1, 1, 1))
+            e.send(eng.HIT, 5, 1.0, -1)
+            y = np.zeros((rate // 2, 2), 'f4')
+            e.L.pw_render_at(e.e, y, len(y), rate)
+            y = y[rate // 10:, 0]
+            k = np.arange(len(y)) / rate
+            A = np.stack([np.sin(2 * np.pi * hz * k), np.cos(2 * np.pi * hz * k)], 1)
+            fit = A @ np.linalg.lstsq(A, y, rcond=None)[0]
+            self.assertAlmostEqual(np.abs(fit).max(), .4, delta=.01)
+            self.assertLess(np.abs(y - fit).max(), .4e-3, f'{hz} at {rate}')
+            e.send(eng.SILENCE)
+            e.render(8000)
 
     def test_opens_and_closes(self):
         e = eng.Engine()

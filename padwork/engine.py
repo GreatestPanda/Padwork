@@ -7,9 +7,10 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _lib = None
+SR = 44100                                                  # the engine always works at this rate
 PLAY, PAUSE, SEEK, SPEED, LOOP, WAIT, AUTO, LGAIN, MASTER, ORIG, HIT, LIFT, SILENCE, ALONG, MUTE = range(1, 16)
 F = C.c_float
-FP, DP, IP = [np.ctypeslib.ndpointer(t, flags='C') for t in ('f4', 'f8', 'i4')]
+FP, DP, IP, LP, SP = [np.ctypeslib.ndpointer(t, flags='C') for t in ('f4', 'f8', 'i4', 'i8', 'i2')]
 
 
 def lib():
@@ -23,11 +24,12 @@ def lib():
                'pw_audio_period': (I, [P]), 'pw_lights_start': (None, [P]), 'pw_midi_open': (I, [P]), 'pw_midi_ok': (I, [P]),
                'pw_midi_check': (I, [P]), 'pw_midi_in': (None, [P, I, I, I]),
                'pw_midi_note': (C.c_char_p, [P, C.POINTER(I), C.POINTER(I), C.POINTER(I)]), 'pw_sample': (None, [P, I, P, I, I]),
-               'pw_slot': (None, [P, I, F, F, I, F, I, I, F, F, F]), 'pw_events': (None, [P, DP, FP, FP, IP, I, C.c_double]),
+               'pw_slot': (None, [P, I, F, F, I, F, I, I, F, F, F]), 'pw_pool': (None, [P, I, P, C.c_int64, F, I]),
+               'pw_events': (None, [P, LP, LP, FP, FP, IP, IP, IP, I, IP, IP, LP, IP, I, C.c_double]),
                'pw_clear': (None, [P]), 'pw_map': (None, [P, IP]), 'pw_buttons': (None, [P, FP]), 'pw_idle': (None, [P, F]),
                'pw_send': (None, [P, I, I, F, F]), 'pw_leds': (None, [P, P]), 'pw_paint': (None, [P, F]),
                'pw_poll': (I, [P, C.POINTER(I), C.POINTER(I)]), 'pw_state': (None, [P, DP]), 'pw_score_reset': (None, [P]),
-               'pw_record': (None, [P, I]), 'pw_recorded': (I, [P, DP, IP, FP, FP, I]), 'pw_render': (None, [P, FP, I]), 'pw_captured': (I, [P, FP, I]),
+               'pw_record': (None, [P, I]), 'pw_recorded': (I, [P, DP, IP, FP, FP, I]), 'pw_render': (None, [P, FP, I]), 'pw_render_at': (None, [P, FP, I, I]), 'pw_captured': (I, [P, FP, I]),
                'pw_sf_open': (P, [P, I]), 'pw_sf_close': (None, [P]), 'pw_sf_has': (I, [P, I, I]), 'pw_sf_name': (C.c_char_p, [P, I, I]),
                'pw_sf_render': (I, [P, I, I, I, F, I, I, FP])}
         for k, (r, a) in sig.items():
@@ -95,12 +97,29 @@ class Engine:
     def slot(self, i, gain, tap, gate, release, choke, layer, colour):
         self.L.pw_slot(self.e, i, gain, tap, int(gate), release, choke, layer, *[float(v) for v in colour])
 
+    def pool(self, i, audio=None, gain=1.0, stretch=True):
+        """a long recording (frames, 2) of 16 bit samples that the pieces of events are taken from. gain: what a full sample stands for,
+        stretch: its pieces get longer when the song is slowed down"""
+        a = np.ascontiguousarray(audio if audio is not None and len(audio) else np.zeros((0, 2)), 'i2')
+        self.L.pw_pool(self.e, i, a.ctypes.data, len(a), gain, int(stretch))
+
     def events(self, ev, length):
-        """ev: list of (seconds, held seconds or 0, loudness, slot), in order of time"""
-        a = np.array([q[0] for q in ev], 'f8') if ev else np.zeros(1)
-        b, c = [np.array([q[i] for q in ev], 'f4') if ev else np.zeros(1, 'f4') for i in (1, 2)]
-        d = np.array([q[3] for q in ev], 'i4') if ev else np.zeros(1, 'i4')
-        self.L.pw_events(self.e, a, b, c, d, len(ev), float(length))
+        """What plays when. ev: list of (seconds, held seconds or 0, loudness, slot), or of (sample, 0, 1, slot, pieces) with
+        pieces = [(pool, begins at this sample of the song, taken from this sample of the pool, how many samples)]."""
+        full = []
+        for q in ev:
+            t = int(round(q[0] * SR)) if len(q) < 5 else int(q[0])
+            p = q[4] if len(q) > 4 else ()
+            full.append((min([r[1] for r in p] + [t]), t, q[1], q[2], q[3], p))
+        full.sort(key=lambda q: q[:2])
+        n = len(full)
+        col = lambda k, t: np.array([q[k] for q in full] or [0], t)
+        count = np.array([len(q[5]) for q in full] or [0], 'i4')
+        first = np.concatenate([[0], np.cumsum(count)[:-1]]).astype('i4')
+        pc = [(r[0], r[1] - q[0], r[2], r[3]) for q in full for r in q[5]] or [(0, 0, 0, 0)]
+        c = lambda k, t: np.array([r[k] for r in pc], t)
+        self.L.pw_events(self.e, col(0, 'i8'), col(1, 'i8'), col(2, 'f4'), col(3, 'f4'), col(4, 'i4'), first, count, n,
+                         c(0, 'i4'), c(1, 'i4'), c(2, 'i8'), c(3, 'i4'), int(count.sum()), float(length))
 
     def send(self, what, a=0, f=0.0, g=0.0):
         self.L.pw_send(self.e, what, int(a), float(f), float(g))

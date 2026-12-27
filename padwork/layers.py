@@ -6,6 +6,7 @@ import shutil
 import time
 import urllib.request
 import numpy as np
+from scipy.ndimage import uniform_filter1d
 from .dsp import db, istft, power, stft
 from .families import FAMILIES, SDR, trust
 
@@ -27,45 +28,49 @@ class Stopped(Exception):
     pass
 
 
+def download(path, size, sha, url, tell, what, stopped=lambda: False):
+    """gets one file; an interrupted download carries on where it stopped. tell(bytes so far)"""
+    part = path + '.part'
+    for attempt in range(8):
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        if have >= size:
+            break
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Padwork', 'Range': f'bytes={have}-'})
+            with urllib.request.urlopen(req, timeout=60) as r, open(part, 'ab' if r.status == 206 else 'wb') as f:
+                if r.status != 206:
+                    have = 0
+                while True:
+                    if stopped():
+                        raise Stopped()
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    f.write(b)
+                    have += len(b)
+                    tell(have)
+        except (OSError, ValueError) as e:
+            if attempt == 7:
+                raise RuntimeError(f'Could not download {what} ({e}). Check the internet connection and try again; it carries on where it stopped.')
+            time.sleep(2 + 3 * attempt)
+    h = hashlib.sha256()
+    with open(part, 'rb') as f:
+        for b in iter(lambda: f.read(1 << 22), b''):
+            h.update(b)
+    if h.hexdigest() != sha:
+        os.remove(part)
+        raise RuntimeError(f'The downloaded file {os.path.basename(path)} was damaged. Please try again.')
+    os.replace(part, path)
+
+
 def fetch(folder, tell=lambda *_: None, stopped=lambda: False):
-    """downloads whatever is missing (2 GB, once). An interrupted download carries on where it stopped."""
+    """downloads whatever is missing (2 GB, once)"""
     os.makedirs(folder, exist_ok=True)
     todo = [m for m in MODELS.values() if not os.path.exists(os.path.join(folder, m[0]))]
-    total = sum(m[1] for m in todo)
-    done = 0
+    total, done = sum(m[1] for m in todo), 0
     for name, size, sha, url in todo:
-        path = os.path.join(folder, name)
-        part = path + '.part'
-        for attempt in range(8):
-            have = os.path.getsize(part) if os.path.exists(part) else 0
-            if have >= size:
-                break
-            try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'Padwork', 'Range': f'bytes={have}-'})
-                with urllib.request.urlopen(req, timeout=60) as r, open(part, 'ab' if r.status == 206 else 'wb') as f:
-                    if r.status != 206:
-                        have = 0
-                    while True:
-                        if stopped():
-                            raise Stopped()
-                        b = r.read(1 << 20)
-                        if not b:
-                            break
-                        f.write(b)
-                        have += len(b)
-                        tell((done + have) / total, f'Getting the splitter, one time only: {(done + have) / 1e9:.2f} of {total / 1e9:.2f} GB')
-            except (OSError, ValueError) as e:
-                if attempt == 7:
-                    raise RuntimeError(f'Could not download the splitter ({e}). Check the internet connection and try again; it carries on where it stopped.')
-                time.sleep(2 + 3 * attempt)
-        h = hashlib.sha256()
-        with open(part, 'rb') as f:
-            for b in iter(lambda: f.read(1 << 22), b''):
-                h.update(b)
-        if h.hexdigest() != sha:
-            os.remove(part)
-            raise RuntimeError(f'The downloaded file {name} was damaged. Please try again.')
-        os.replace(part, path)
+        download(os.path.join(folder, name), size, sha, url,
+                 lambda b: tell((done + b) / total, f'Getting the splitter, one time only: {(done + b) / 1e9:.2f} of {total / 1e9:.2f} GB'), 'the splitter', stopped)
         done += size
 
 
@@ -140,6 +145,15 @@ class Pieces:
         return r
 
 
+def two_voices(lead, back, voice, x, w=4410):
+    """Do two voices sing at the same time, for a good part of the singing? Only then are lead and backing two layers. Otherwise
+    it is one voice, whatever the splitter takes it for from one word to the next."""
+    a, b, v, m = [db(uniform_filter1d((q ** 2).mean(0), w)[::w] + 1e-12) for q in (lead, back, voice, x)]
+    floor = np.maximum(m - 26, np.percentile(v, 99) - 30)
+    both = (a > floor) & (b > floor) & (np.abs(a - b) < 12)
+    return bool(both.sum() > max(15, .1 * (v > floor).sum()))
+
+
 def forget_old_pieces(folder, days=21):
     """songs that were stopped for good do not stay on the disk forever"""
     try:
@@ -172,7 +186,7 @@ def split(mix, folder, tell=lambda *_: None, stopped=lambda: False, quick=False,
     cost = [len(W1) * 11.0 * 2.9, len(W2) * 10.0 * 4.6, len(W3) * 2.96 * 1.15]
     whole, spent, worked = sum(cost), 0.0, 0.0
     if keep:
-        keep = os.path.join(keep, hashlib.sha1(x.tobytes() + repr((quick, h1, h2, h3)).encode()).hexdigest()[:16])
+        keep = os.path.join(keep, hashlib.sha1(x.tobytes() + repr((2, quick, h1, h2, h3)).encode()).hexdigest()[:16])
     pieces = Pieces(keep, 160.0 * n)
 
     def step(c, text):
@@ -227,9 +241,7 @@ def split(mix, folder, tell=lambda *_: None, stopped=lambda: False, quick=False,
     net = None
     names = ['drums', 'bass', 'vocal', 'lead', 'back', 'kick', 'snare', 'toms', 'hats', 'perc']
     A = {k: np.zeros((2, n), 'f4') for k in names}
-    frames = 1 + int(np.ceil(n / 512))
-    fam = {f: np.zeros((1025, frames), 'f4') for f in FAMILIES}
-    famw = np.zeros(frames, 'f4')
+    fam = {}
     active = None
     order = list(range(len(W2)))
     scan = set(order[::max(1, len(order) // 6)][:8])        # a few stretches first, to see which instruments there are
@@ -273,39 +285,27 @@ def split(mix, folder, tell=lambda *_: None, stopped=lambda: False, quick=False,
                     'kick': got['kick'], 'snare': got['snare'], 'toms': got['toms'], 'hats': got['hh']}
             st = torch.stack([got[k] for k in ('percussion', 'congas', 'tambourine', 'timpani', 'triangle')])
             outs['perc'] = torch.gather(st, 0, st.abs().argmax(0, keepdim=True))[0]
-            Y = net.to_audio(torch.cat([outs[k] for k in names]), size).float().cpu().numpy().reshape(len(names), 2, size)
-            out['y'] = Y[:, :, :m]
-            # how strongly every instrument family is heard at every pitch and moment
-            bow = P('bowed_strings')
-            for f, ks in FAMILIES.items():
-                best = None
-                for k in ks:
-                    if k in got:
-                        v = P(k)
-                        if k == 'strings':
-                            v = torch.clamp(v - 1.5 * bow, min=0)
-                        v = v * trust(k)
-                        best = v if best is None else torch.maximum(best, v)
-                if best is not None:
-                    out['family ' + f] = best.float().sqrt().cpu().numpy()
+            # every instrument family: at each pitch and moment what its most believable member hears
+            kinds = [f for f, ks in FAMILIES.items() if any(k in got for k in ks)]
+            for f in kinds:
+                ks = [k for k in FAMILIES[f] if k in got]
+                st = torch.stack([got[k] * (0.35 + 0.65 * trust(k)) ** .5 for k in ks])
+                outs[f] = torch.gather(st, 0, (st.abs() ** 2).sum(1, keepdim=True).argmax(0, keepdim=True).expand(1, *st.shape[1:]))[0]
+            Y = net.to_audio(torch.cat([outs[k] for k in names + kinds]), size).float().cpu().numpy().reshape(-1, 2, size)
+            out['y'] = Y[:len(names), :, :m]
+            for f, y in zip(kinds, Y[len(names):]):
+                out['family ' + f] = y[:, :m]
             return out
         got = pieces.get(f'instruments-{q}', make)
         if 'heard' in got:
             heard = np.maximum(heard, got['heard'])
         for k, y in zip(names, got['y']):
             A[k][:, s:s + m] += y * e[:m]
-        fa = int(round(s / 512))
-        T = 1 + size // 512
-        w = np.interp(np.arange(T) * 512, np.arange(size), e).astype('f4')
-        t1 = min(T, frames - fa)
         for f in FAMILIES:
             if 'family ' + f in got:
-                fam[f][:, fa:fa + t1] += got['family ' + f][:, :t1].astype('f4') ** 2 * w[:t1]
-        famw[fa:fa + t1] += w[:t1]
+                fam.setdefault(f, np.zeros((2, n), 'f4'))[:, s:s + m] += got['family ' + f] * e[:m]
         step(cost[1] / len(W2), 'Finding every instrument')
         del got
-    for f in fam:
-        fam[f] /= np.maximum(famw, 1e-3)
     net = None
     if cuda:
         torch.cuda.empty_cache()
@@ -345,11 +345,63 @@ def split(mix, folder, tell=lambda *_: None, stopped=lambda: False, quick=False,
                                'ride': kit[4], 'crash': kit[5], 'perc': A['perc']})
     else:
         parts = {}
-    two = _share(voc, {'lead': A['lead'], 'back': A['back']}) if db(power(A['back']) / (power(A['vocal']) + 1e-12)) > -13 else None
+    two = _share(voc, {'lead': A['lead'], 'back': A['back']}) if two_voices(A['lead'], A['back'], A['vocal'], x) else None
     k = 1.0 / level
     return dict(drums=drums * k, bass=bass * k, vocals=voc * k, rest=rest * k,
                 lead=(two['lead'] if two else voc) * k, back=two['back'] * k if two else None,
-                parts={p: v * k for p, v in parts.items()}, families=fam, scale=level, pieces=pieces.home)
+                parts={p: v * k for p, v in parts.items()}, families={f: v * k for f, v in families(rest, fam, power(x)).items()}, pieces=pieces.home)
+
+
+def families(rest, guesses, whole, few=-13.0, faint=-21.0):
+    """One layer for every instrument family that plays a real part. What the splitter gave to nobody goes to the instruments
+    that sound around it, so that the layers add up. Only what stands alone and is loud enough becomes a layer called Other.
+    guesses: family -> audio, whole: the power of the song."""
+    if not guesses or db(power(rest) / whole) < -45:
+        return {}
+    F = np.arange(1025)
+    lo, hi = np.maximum(0, (F / 1.5).astype(int) - 2), np.minimum(1025, (F * 1.5).astype(int) + 3)
+
+    def wide(p):                                            # about an octave and a fifth of a second around every spot
+        c = np.vstack([np.zeros((1, p.shape[1])), np.cumsum(p, 0, 'f8')])
+        return np.maximum(uniform_filter1d((c[hi] - c[lo]) / (hi - lo)[:, None], 19, axis=1), 0)
+
+    def shares(P, G):
+        claimed = sum(G.values())
+        other = np.maximum(P - claimed, 0)
+        near = {f: wide(v) for f, v in G.items()}
+        s, o = sum(near.values()) + 1e-12, wide(other)
+        alone = np.clip(1.5 * o / (o + s + 1e-12) - 0.75, 0, 1)
+        tot = claimed + other + 1e-12
+        M = {f: (v + other * (1 - alone) * near[f] / s) / tot for f, v in G.items()}
+        M['Other'] = other * alone / tot
+        return M
+
+    def through(want, make):
+        """goes through the song in stretches, to keep memory use low"""
+        n, block, pad = rest.shape[1], 44100 * 30, 2048 * 8
+        out, energy = {}, {}
+        for a in range(0, n, block):
+            i, j, b = max(0, a - pad), min(n, a + block + pad), min(n, a + block)
+            X = stft(rest[:, i:j])
+            P = (np.abs(X) ** 2).sum(0)
+            M = shares(P, {f: (np.abs(stft(guesses[f][:, i:j])) ** 2).sum(0) for f in want})
+            for f, m in M.items():
+                energy[f] = energy.get(f, 0) + float((P * m).sum())
+            if make:
+                keep = {f: m for f, m in M.items() if f in make}
+                t = sum(keep.values()) + 1e-9               # the others are shared out among those that stay
+                for f, m in keep.items():
+                    y = istft(X * (m / t), j - i)
+                    out.setdefault(f, np.zeros_like(rest))[:, a:b] = y[:, a - i:b - i]
+        t = sum(energy.values()) + 1e-12
+        return out, {f: db(v / t) for f, v in energy.items()}
+    level = db(power(rest) / whole)
+    _, E = through(list(guesses), None)
+    real = [f for f in guesses if E[f] > few and E[f] + level > faint] or [max(guesses, key=lambda f: E[f])]
+    _, E = through(real, None)
+    if E['Other'] > -8 and E['Other'] + level > -15:
+        real = real + ['Other']
+    return through([f for f in real if f != 'Other'], real)[0]
 
 
 def _share(x, guesses, n=2048, hop=512, block=44100 * 30):

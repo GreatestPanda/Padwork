@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from . import engine as eng
 from . import look
 from . import pc
-from .board import Board
+from .notes import name_of
+from .board import Board, swap
 from .song import COLOUR
 
 SONGS = ('.mp3', '.m4a', '.wav', '.flac', '.ogg', '.opus', '.aac', '.wma', '.aif', '.aiff', '.mp4', '.m4p', '.webm', '.mka')
@@ -233,6 +234,9 @@ class Jobs(QObject):
         if 'error' in m:
             job['error'] = m['error']
             return
+        if 'note' in m:
+            job['note'] = m['note']
+            return
         if m.get('title'):
             job['name'] = m['title']
         if 'download' in m:
@@ -401,10 +405,14 @@ class SettingsDialog(QDialog):
 
 # ---------------------------------------------------------------- right side
 
-class LayerRow(QWidget):
-    changed, chords = Signal(str, str), Signal(str, bool)
+def short(layer):
+    return 'Backing' if layer == 'Backing vocals' else layer
 
-    def __init__(self, name, note, colour, can_play, chords):
+
+class LayerRow(QWidget):
+    changed, finer = Signal(str, str), Signal(str, bool)
+
+    def __init__(self, name, note, colour, can_play, fine):
         super().__init__()
         self.name = name
         g = QGridLayout(self)
@@ -413,7 +421,7 @@ class LayerRow(QWidget):
         g.setVerticalSpacing(4)
         g.setColumnStretch(1, 1)
         g.addWidget(Swatch(colour), 0, 0)
-        t = Elide(name)
+        t = Elide(short(name))
         t.setFont(look.font(15, look.QFont.DemiBold))
         g.addWidget(t, 0, 1)
         self.seg = Segments([('app', 'App', 'The app plays this layer'), ('you', 'You', 'You play this layer on the pads'),
@@ -422,11 +430,13 @@ class LayerRow(QWidget):
         self.can = can_play
         g.addWidget(self.seg, 0, 2)
         self.note = Elide(note, 'note')
-        g.addWidget(self.note, 1, 1, 1, 1 if chords is not None else 2)
-        if chords is not None:
-            self.ch = Segments([('chords', 'Chords', 'One pad plays a whole chord'), ('notes', 'Notes', 'Every note has its own pad')], True)
-            self.ch.set('chords' if chords else 'notes')
-            self.ch.chosen.connect(lambda k: self.chords.emit(name, k == 'chords'))
+        g.addWidget(self.note, 1, 1, 1, 1 if fine is not None else 2)
+        if fine is not None:
+            voice = name in ('Vocals', 'Backing vocals')
+            self.ch = Segments([('whole', 'Lines', 'One pad sings a whole line'), ('fine', 'Words', 'Every word has its own pad')] if voice else
+                               [('whole', 'Chords', 'One pad plays everything that is struck at once'), ('fine', 'Notes', 'Every note has its own pad')], True)
+            self.ch.set('fine' if fine else 'whole')
+            self.ch.chosen.connect(lambda k: self.finer.emit(name, k == 'fine'))
             g.addWidget(self.ch, 1, 2, Qt.AlignRight)
 
     def show_mode(self, state, listening):
@@ -445,7 +455,7 @@ class SoundPanel(QWidget):
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(7)
-        self.empty = label('Press a pad to see where its sound comes from and how clean it is.', 'soft', True)
+        self.empty = label('Press a pad to see where its sound comes from and how clearly it stands out.', 'soft', True)
         v.addWidget(self.empty)
         self.box = QWidget()
         b = QVBoxLayout(self.box)
@@ -464,9 +474,9 @@ class SoundPanel(QWidget):
         h.addWidget(self.score)
         self.meter = look.Meter()
         self.info = label('', 'note', True)
-        self.ver = Segments([('song', 'From the song', 'The sound as it was pulled out of the song'),
+        self.ver = Segments([('song', 'From the song', 'The recording itself: every place in the song plays its own piece'),
                              ('repaired', 'Repaired', 'The song\'s own sound, with the buried parts filled in from the closest library sound'),
-                             ('library', 'Library', 'The closest clean library sound, tuned to fit')], True)
+                             ('library', 'Library', 'The closest clean library sound, tuned to fit, at every place in the song')], True)
         self.ver.chosen.connect(lambda k: self.item is not None and self.version.emit(self.item['id'], k))
         self.why = label('', 'note', True)
         self.file = button('Show its file', 'flat', on=lambda: self.item is not None and self.reveal.emit(self.item['id']))
@@ -500,14 +510,20 @@ class SoundPanel(QWidget):
         self.wave.update()
         c = s['clean']
         self.words.setText('Clean score')
-        self.words.setToolTip('0 to 100: how much of what was pulled out of the song is really this sound')
-        how = 'Very clean' if c >= 75 else 'Clean' if c >= 55 else 'Some bleed from other sounds' if c >= 35 else 'It was buried under other sounds'
+        self.words.setToolTip('0 to 100: how much of what is heard at this sound\'s pitches and moments in the song is this sound')
+        how = 'Stands out clearly' if c >= 65 else 'Clean' if c >= 45 else 'Some other sounds are close by' if c >= 25 else 'It is hidden behind other sounds in the song'
         self.score.setText(str(c))
         self.meter.set(c)
         n = s['plays']
-        t = ('Plays once' if n == 1 else f'Built from {n} places in the song') + f", {s['length']:.2f} s long."
-        if 'notes' in s:
-            t += ' Notes: ' + ', '.join(board.sounds[i]['name'].split(' ', 1)[-1] for i in s['notes']) + '.'
+        if board.old:
+            t = ('Plays once' if n == 1 else f'Built from {n} places in the song') + f", {s['length']:.2f} s long."
+            if 'notes' in s:
+                t += ' Notes: ' + ', '.join(board.sounds[i]['name'].split(' ', 1)[-1] for i in s['notes']) + '.'
+        else:
+            t = 'Plays once' if n == 1 else f'Plays {n} times, each time with its own piece of the song'
+            t += f", {s['length']:.2f} s long." if s['length'] < 10 else '.'
+            if len(s.get('keys') or []) > 1:
+                t += ' Notes: ' + ', '.join(name_of(k) for k in s['keys']) + '.'
         self.info.setText(f'{how}. {t}')
         have = ['song'] + [k for k in ('repaired', 'library') if k in s]
         self.ver.show_only(have)
@@ -883,10 +899,18 @@ class Window(QMainWindow):
 
     def _demo(self):
         """a small board that comes along, so there is something to play from the first minute"""
-        src = os.path.join(APP, 'demo')
-        if self.set['demo'] and os.path.isdir(src) and not self.scan():
+        src, there = os.path.join(APP, 'demo'), {os.path.basename(b['folder']): b for b in self.scan()}
+        for n in sorted(os.listdir(src)) if os.path.isdir(src) else []:
+            old = there.get(n) if n in there and there[n]['version'] < 2 and not there[n]['source'] else None       # an older Padwork left it
+            if not old and (there or not self.set['demo']):
+                continue
+            to = os.path.join(self.set['boards'], n)
             try:
-                shutil.copytree(src, self.set['boards'], dirs_exist_ok=True, copy_function=shutil.copyfile)
+                shutil.rmtree(to + '.part', ignore_errors=True)
+                shutil.copytree(os.path.join(src, n), to + '.part', copy_function=shutil.copyfile)
+                to = swap(to + '.part', to)
+                if old:                                     # it keeps its place in the list
+                    os.utime(os.path.join(to, 'sounds'), (old['when'], old['when']))
             except OSError:
                 traceback.print_exc()
         self.set['demo'] = False
@@ -906,8 +930,8 @@ class Window(QMainWindow):
                 with open(p, encoding='utf-8') as f:
                     b = json.load(f)
                 if b.get('format') == 'padwork-board':
-                    out.append(dict(folder=os.path.join(self.set['boards'], n), title=b['title'], artist=b['artist'], sounds=len(b['sounds']),
-                                    covered=b['covered'], source=b.get('source', ''), when=when))
+                    out.append(dict(folder=os.path.join(self.set['boards'], n), title=b['title'], artist=b['artist'], sounds=sum(not s.get('fine') for s in b['sounds']),
+                                    covered=b['covered'], source=b.get('source', ''), version=b.get('version', 1), when=when))
             except (OSError, ValueError, KeyError):
                 continue
         return sorted(out, key=lambda b: -b['when'])
@@ -994,6 +1018,8 @@ class Window(QMainWindow):
             if self.board is None or not playing or os.path.normcase(self.board.folder) == os.path.normcase(j['folder']):
                 self.open_board(j['folder'])
         self.jobs.start()
+        if j.get('note'):
+            self.say(f"{j['name']}: {j['note']}")
 
     def _row_clicked(self, it):
         k, d = it.data(Qt.UserRole)
@@ -1100,7 +1126,7 @@ class Window(QMainWindow):
 
     def keep_board(self):
         if self.board is not None:
-            self.board.b['play'] = dict(layers=self.state_, chords=self.board.use_chords, left=self.left_on)
+            self.board.b['play'] = dict(layers=self.state_, fine=sorted(self.board.fine), left=self.left_on)
             try:
                 self.board.keep()
             except OSError:
@@ -1123,7 +1149,7 @@ class Window(QMainWindow):
             try:
                 b = Board(folder)
                 p = b.b.get('play', {})
-                b.use_chords.update({k: v for k, v in p.get('chords', {}).items() if k in b.use_chords and k in b.b['chord_events']})
+                b.fine = (set(p.get('fine', [])) | {k for k, v in p.get('chords', {}).items() if not v}) & b.finer
                 b.load(self.engine)
                 b.shapes = {s['id']: self._shape(b, s) for s in b.items}
                 self._load_left(b)
@@ -1143,19 +1169,21 @@ class Window(QMainWindow):
     def _load_left(self, b):
         """the original (for comparing) and the part of the song that no pad plays"""
         import soundfile as sf
-        b.left = []
+        b.left, b.left_loud = [], 0.0
         p = os.path.join(b.folder, 'layers', 'Original.flac')
         if os.path.exists(p):
             x, r = sf.read(p, always_2d=True, dtype='float32')
             self.engine.sample(-1, x.T, r)
+            whole = float((x ** 2).mean()) + 1e-12
         p = os.path.join(b.folder, 'layers', 'Left over.flac')
         if os.path.exists(p):
-            x, r = sf.read(p, always_2d=True, dtype='float32')
+            x, r = sf.read(p, always_2d=True, dtype='int16')
+            self.engine.pool(LEFT_LAYER, x)
+            self.engine.sample(LEFT_SLOT, np.zeros((2, 64), 'f4'))
+            self.engine.slot(LEFT_SLOT, 1.0, 1.0, False, 0.02, 0, LEFT_LAYER, (0, 0, 0))
             n = int(PIECE * r)
-            for k in range(min(500, int(np.ceil(len(x) / n)))):
-                self.engine.sample(LEFT_SLOT + k, x[k * n:(k + 1) * n].T, r)
-                self.engine.slot(LEFT_SLOT + k, 1.0, 1.0, False, 0.02, 0, LEFT_LAYER, (0, 0, 0))
-                b.left.append((k * PIECE, 0.0, 1.0, LEFT_SLOT + k))
+            b.left = [(k, 0.0, 1.0, LEFT_SLOT, [(LEFT_LAYER, k, k, min(n, len(x) - k))]) for k in range(0, len(x), n)]
+            b.left_loud = float(((x[::7] / 32768.0) ** 2).mean()) / whole
 
     def _loaded(self, b, err):
         self.loading = False
@@ -1182,7 +1210,11 @@ class Window(QMainWindow):
         self.title.setText(b.b['title'])
         t = b.b.get('tempo')
         bits = [b.b['artist']] if b.b['artist'] else []
-        bits += [f"{len(b.sounds)} sounds"] + ([f"{t['bpm']:.0f} beats per minute"] if t else []) + [f"the pads rebuild {b.b['covered']}% of the song"]
+        bits += [f"{sum(not s.get('fine') for s in b.sounds)} sounds"] + ([f"{t['bpm']:.0f} beats per minute"] if t else [])
+        if b.old:
+            bits.append('made by an older Padwork: right-click it in the list to take it apart again')
+        else:
+            bits += [f"the pads rebuild {b.b['covered']}% of the song"] + ([] if {'Vocals', 'Backing vocals'} & set(b.layers) else ['no vocals in it'])
         self.facts = bits
         self._facts()
         self.title.update()
@@ -1196,21 +1228,21 @@ class Window(QMainWindow):
 
     def events(self):
         if self.board:
-            self.engine.events(sorted(self.board.events() + self.board.left), self.board.length)
+            self.engine.events(self.board.events() + self.board.left, self.board.length)
 
     def _marks(self):
         b = self.board
-        lanes = [(l, (1, .30, 0) if l == 'Drums' else COLOUR.get(l, (.8, .8, .8))) for l in b.layers]
+        lanes = [(short(l), (1, .30, 0) if l == 'Drums' else COLOUR.get(l, (.8, .8, .8))) for l in b.layers]
         by = {s['id']: s for s in b.items}
-        lo = {l: min([s.get('pitch', 0) for s in b.sounds if s['layer'] == l] or [0]) for l in b.layers}
-        hi = {l: max([s.get('pitch', 0) for s in b.sounds if s['layer'] == l] or [1]) for l in b.layers}
+        keys = {l: [q for s in b.sounds if s['layer'] == l for q in (s.get('keys') or ([s['pitch']] if s.get('pitch') is not None else []))[:1]] for l in b.layers}
+        lo, hi = {l: min(k or [0]) for l, k in keys.items()}, {l: max(k or [1]) for l, k in keys.items()}
         marks = []
-        for t, i, g, d in b.b['events']:
+        for t, i, g, d in b.places():
             s = by[i]
             l = s['layer']
-            tone = s.get('pitch') is not None
-            v = (s['pitch'] - lo[l]) / max(1, hi[l] - lo[l]) if tone else 0.5
-            marks.append((b.layers.index(l), t, d if tone else (s['length'] if l in ('Vocals', 'Backing vocals') else 0), v, s['colour'], g))
+            key = s['pitch'] if s.get('pitch') is not None else min(s['keys']) if s.get('keys') else None
+            v = 0.5 if key is None else (key - lo[l]) / max(1, hi[l] - lo[l])
+            marks.append((b.layers.index(l), t, 0 if l == 'Drums' else d or s['length'], v, s['colour'], g))
         self.strip.set_song(lanes, marks, b.length, b.b.get('tempo'))
 
     # ---- pads and pages
@@ -1224,7 +1256,7 @@ class Window(QMainWindow):
             self.engine.map([-1] * 64)
             self.paint_buttons()
             return
-        pages = b.b['pages']
+        pages = b.pages()
         self.page = min(self.page, len(pages) - 1)
         by = {s['id']: s for s in b.items}
         items = []
@@ -1234,20 +1266,25 @@ class Window(QMainWindow):
                 items.append(None)
                 continue
             w = s['name'].split(' ')
-            if s['layer'] in ('Drums', 'Effects', 'Vocals', 'Backing vocals') or len(w) == 1:
+            if s['layer'] in ('Vocals', 'Backing vocals'):
+                k = 1                                       # the first words of a line, on two rows
+                while k < len(w) - 1 and len(' '.join(w[:k + 1])) < 9:
+                    k += 1
+                lab = [' '.join(w[:k]), ' '.join(w[k:])] if k < len(w) else [s['name']]
+            elif s['layer'] in ('Drums', 'Effects') or len(w) == 1:
                 lab = [s['name']] if len(s['name']) < 9 or len(w) == 1 else [w[0], ' '.join(w[1:])]
             else:
                 lab = [' '.join(w[1:]), w[0]]
             tip = f"{s['name']}, clean score {s['clean']}, plays " + ('once' if s['plays'] == 1 else f"{s['plays']} times")
             items.append(dict(slot=v, label=lab, clean=s.get('clean'), tip=tip))
-        self.pads.set_items(items, [p['name'] for p in pages] + [''] * (8 - len(pages)))
+        self.pads.set_items(items, [short(p['name']) for p in pages] + [''] * (8 - len(pages)))
         self.engine.map(pages[self.page]['pads'])
         self.paint_buttons()
 
     def paint_buttons(self):
         c = np.zeros((16, 3))
         if self.board:
-            for i, p in enumerate(self.board.b['pages'][:8]):
+            for i, p in enumerate(self.board.pages()[:8]):
                 col = (1, .30, 0) if p['layer'] == 'Drums' else COLOUR.get(p['layer'], (1, 1, 1))
                 c[i] = np.array(col) * (1.0 if i == self.page else 0.12)
             on = self.engine.state()['playing']
@@ -1279,7 +1316,7 @@ class Window(QMainWindow):
         if not down or not self.board:
             return
         if i < 8:
-            if i < len(self.board.b['pages']):
+            if i < len(self.board.pages()):
                 self.page = i
                 self.show_page()
         else:
@@ -1312,14 +1349,14 @@ class Window(QMainWindow):
         info = {q['name']: q for q in self.board.b['layers']}
         for l in self.board.layers:
             q = info.get(l, dict(sounds=0, covered=0, colour=(.8, .8, .8)))
-            note = f"{q['sounds']} sound{'' if q['sounds'] == 1 else 's'}"
-            r = LayerRow(l, note, (1, .30, 0) if l == 'Drums' else COLOUR.get(l, (.8, .8, .8)), True,
-                         self.board.use_chords[l] if l in self.board.b['chord_events'] else None)
+            what = {'Vocals': 'line', 'Backing vocals': 'line'}.get(l, 'sound') if not self.board.old else 'sound'
+            note = f"{q['sounds']} {what}{'' if q['sounds'] == 1 else 's'}"
+            r = LayerRow(l, note, (1, .30, 0) if l == 'Drums' else COLOUR.get(l, (.8, .8, .8)), True, l in self.board.fine if l in self.board.finer else None)
             r.changed.connect(self._layer)
-            r.chords.connect(self._chords)
+            r.finer.connect(self._finer)
             self.lay_v.addWidget(r)
             self.lay[l] = r
-        if self.board.left:
+        if self.board.left and self.board.left_loud > 10 ** -2.5:      # too faint to matter: it plays along without a switch
             r = LayerRow('Left over', 'What no pad plays', (.62, .62, .6), False, None)
             r.changed.connect(self._layer)
             self.lay_v.addWidget(r)
@@ -1333,9 +1370,11 @@ class Window(QMainWindow):
             self.state_[name] = how
         self.apply()
 
-    def _chords(self, name, on):
-        self.board.use_chords[name] = on
+    def _finer(self, name, on):
+        self.board.fine = self.board.fine | {name} if on else self.board.fine - {name}
         self.events()
+        self.show_page()
+        self._marks()
 
     def apply(self):
         """tells the engine who plays what"""
@@ -1351,7 +1390,7 @@ class Window(QMainWindow):
             e.send(eng.AUTO, i, 0 if you else 1)
             e.send(eng.MUTE, i, 1 if s == 'off' or (not self.backing and not you) else 0)
             self.lay[l].show_mode(s, not along)
-        e.send(eng.MUTE, LEFT_LAYER, 0 if self.left_on and self.backing and self.speed == 1 else 1)
+        e.send(eng.MUTE, LEFT_LAYER, 0 if self.left_on and self.backing else 1)
         if 'Left over' in self.lay:
             self.lay['Left over'].show_mode('app' if self.left_on else 'off', True)
         self.strip.mine = {l for l, s in self.state_.items() if s == 'you'} if along else set()
@@ -1373,6 +1412,7 @@ class Window(QMainWindow):
         self.board.put(self.engine, s, *self.board.cache[i])
         self.board.shapes[i] = self._shape(self.board, s)
         self.pick(i)
+        self.events()
         self.keep_board()
         self.engine.send(eng.HIT, i, 1.0, -1)
 

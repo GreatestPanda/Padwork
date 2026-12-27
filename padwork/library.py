@@ -7,9 +7,10 @@ import os
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 from scipy.signal import resample_poly
-from .dsp import SR, db, envelope, fades, istft, melbank, stft
+from .dsp import SR, db, envelope, fades, melbank, stft
 from .engine import SoundFont
-from .repeats import H, N, align, cut, useful_length
+from .cutup import sounding
+from .repeats import cut
 
 FOLDER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'library')
 SF2 = 'GeneralUser-GS.sf2'
@@ -95,7 +96,7 @@ class Library:
     def _add(self, name, x):
         x = x[:, _start(x):]
         if x.shape[1] > 300 and np.abs(x).max() > 1e-4:
-            self.hits.append((name, fades(x[:, :useful_length(x, -55, 4.0)], 0.0005, 0.01), picture(x)))
+            self.hits.append((name, fades(x[:, :min(4 * SR, sounding(x, -55) + 900)], 0.0005, 0.01), picture(x)))
 
     # ---- drums and noises
 
@@ -182,25 +183,3 @@ def tune(y, c, strength=1.0):
     z *= np.sqrt((s[:, s0:s0 + m] ** 2).sum() / ((z[:, :m] ** 2).sum() + 1e-12))
     out = np.concatenate([np.zeros((2, s0), 'f4'), z], 1)
     return fades(out, 0.0005, 0.02).astype('f4')
-
-
-def repair(c, y):
-    """keeps the song's own sound wherever it came out clearly, and fills the rest in from the tuned library sound"""
-    s = c['s']
-    n = min(s.shape[1], y.shape[1])
-    ref = y[:, :n]
-    sh, r = align(ref[None, :, :int(min(n, 0.1 * SR))], s[:, :int(min(n, 0.1 * SR))], 160)
-    y = cut(y, int(sh[0]), y.shape[1]) if r[0] > 0.3 else y
-    L = max(s.shape[1], y.shape[1])
-    A, B = stft(cut(s, 0, L), N, H), stft(cut(y, 0, L), N, H)
-    E = c['err'].astype('f4')
-    e = np.full(A.shape[1:], np.inf, 'f4')
-    t = min(E.shape[1], A.shape[2])
-    e[:, :t] = E[:, :t]
-    p = (np.abs(A) ** 2).sum(0)
-    q = (np.abs(B) ** 2).sum(0)
-    ps, qs = uniform_filter1d(uniform_filter1d(p, 5, axis=0), 3, axis=1), uniform_filter1d(uniform_filter1d(q, 5, axis=0), 3, axis=1)
-    keep = ps / (ps + 3.0 * e + 1e-12)                      # how sure we are of the song's own version, point by point
-    want = np.where(qs > 1e-12, 1 - keep, 0)
-    Z = A * np.maximum(keep, 0) + B * np.sqrt(np.clip(want, 0, 1)) * (keep < 0.75)
-    return fades(istft(Z, L, N, H), 0.0008, 0.02), float((keep * ps).sum() / (ps.sum() + 1e-12))

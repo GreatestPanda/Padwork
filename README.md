@@ -2,7 +2,7 @@
 
 A midi software that specializes in turning music files into separated libraries, ready to play.
 
-Give Padwork a song. It takes the recording apart into its single sounds, every drum hit, bass note, chord and voice, and puts each one on its own pad of a Novation Launchpad MK2. Then you play the song yourself.
+Give Padwork a song. It takes the recording apart into its single sounds, every drum hit, bass note, chord and sung line, and puts each one on its own pad of a Novation Launchpad MK2. The pads show what they play, down to the words of the lyrics. Then you play the song yourself, with the real sounds of the recording.
 
 ![Padwork with the demo groove on the board](docs/window.png)
 
@@ -10,7 +10,7 @@ Give Padwork a song. It takes the recording apart into its single sounds, every 
 
 - Windows 10 or 11, 64-bit, or a [Steam Deck](#on-a-steam-deck)
 - A Novation Launchpad MK2. Without one, you can click the pads with the mouse or tap them on a touchscreen.
-- About 8 GB of memory and 5 GB of free disk space. An NVIDIA graphics card is not needed, but it makes taking songs apart much faster. With one, plan for 12 GB of disk space.
+- About 8 GB of memory and 6 GB of free disk space. An NVIDIA graphics card is not needed, but it makes taking songs apart much faster. With one, plan for 13 GB of disk space.
 
 ## Install
 
@@ -18,7 +18,7 @@ Give Padwork a song. It takes the recording apart into its single sounds, every 
 2. Plug in the Launchpad and close other programs that use it, such as Ableton.
 3. Double-click **Start Padwork**.
 
-The first start fetches Python and the parts Padwork runs on: about 350 MB, or about 3 GB with an NVIDIA card. Your first song also fetches the splitter (2 GB). After that, Padwork needs no internet, and your songs never leave your PC.
+The first start fetches Python and the parts Padwork runs on: about 350 MB, or about 3 GB with an NVIDIA card. Your first song also fetches the splitter (2 GB) and the lyrics reader (490 MB). After that, Padwork needs no internet, and your songs never leave your PC.
 
 If Windows says it protected your PC, choose **More info**, then **Run anyway**. It says that because the program is not signed by a company.
 
@@ -48,7 +48,7 @@ This version is new and has not been tried on a real Deck yet. The same line als
 
 | | |
 | --- | --- |
-| Pads | Play the sounds. The bar on each pad shows how clean the sound is. |
+| Pads | Play the sounds. The bar on each pad shows how clearly its sound stands out from the rest of the song. |
 | Top buttons | Pages: Main first, then one page for every layer. |
 | Right buttons | Play, Restart, Slower, Original (hold it to compare), Stop, Backing (you alone, or with the song), Mode, Record |
 
@@ -57,6 +57,10 @@ There are three modes:
 - **Listen:** the app plays the song and shows which pad is which.
 - **Play along:** you play the layers marked You, and the app plays the rest.
 - **Wait for me:** the song stops at each of your pads until you press it.
+
+When you play along, a pad plays the piece that belongs to that place in the song, so the third verse sounds like the third verse. On its own, a pad plays the clearest example of its sound.
+
+Vocals can be played line by line or word by word, and instruments as whole chords or note by note, where the notes can be told apart. **Lines / Words** and **Chords / Notes** next to the layer switch between them.
 
 ## If the pads light up but presses do nothing
 
@@ -70,31 +74,35 @@ Windows 11 has a new MIDI system. It can stop passing on presses while the light
 
 ## What happens to a song
 
-1. Three neural networks split it into drums, bass, vocals and instruments, find out which instruments are playing, and take the drum kit apart.
-2. In every layer, each hit and note is found and lifted out on its own. When a sound comes back, all its appearances are lined up and combined: what they share is the sound itself, and what differs is other instruments leaking in.
-3. The song is rebuilt from these sounds alone and compared with the original. Sounds that were missed are searched for again, and every sound gets a clean score from 0 to 100.
-4. Each sound is compared with about 670 drum sounds and 250 instruments. Where a sound came out rough, the buried parts are filled in from the closest match. You can switch every sound between **From the song**, **Repaired** and **Library**.
-5. Everything goes onto the pads, colored by layer.
+1. Three neural networks split it into drums, bass, vocals and every kind of instrument, and take the drum kit apart.
+2. Each of these layers is cut wherever something new begins: at every drum hit, every stroke of an instrument, every line that is sung. Every moment of every layer goes to exactly one piece, so the pieces add up to the song again. Nothing is imitated.
+3. Pieces that are the same drum, chord or line share a pad. Where the notes of an instrument can be told apart, each note also gets a pad of its own.
+4. The lyrics reader listens to the separated voice and writes the words on the pads. It knows 25 European languages.
+5. Every drum, note and chord is compared with about 670 drum sounds and 250 instruments. If you like the clean version better, switch a pad from **From the song** to **Library**.
+
+All of this happens on your own computer.
 
 ## Your files
 
-Boards are kept in your Music folder, under Padwork, as ordinary files:
+Boards are kept in your Music folder, under Padwork, as ordinary files. A song takes about 100 MB per minute.
 
 | | |
 | --- | --- |
-| `sounds` | every sound as a WAV file |
-| `layers` | drums, bass, vocals, instruments and what is left over, as FLAC |
+| `sounds` | the sound of every pad as a WAV file |
+| `pieces` | every place in the song, cut out, layer by layer (FLAC) |
+| `layers` | drums, bass, vocals, every instrument and what is left over (FLAC) |
 | `... - music.mid` | the song as notes |
-| `... - pads.mid` | which sound plays when |
-| `... .sfz` | all sounds as an instrument for SFZ samplers |
+| `... - pads.mid` | which pad plays when |
+| `... .sfz` | all pads as an instrument for SFZ samplers |
 | `takes` | what you record |
-| `board.json` | names, colors, timing and pages, readable as text |
+| `board.json` | names, colors, timing and pieces, readable as text |
 
 ## Good to know
 
-- A finished song is one flat recording, so some traces of other instruments can remain. Kick, snare, hats, bass and voices come out cleanest. Cymbals, rare toms and single notes inside thick chords are the hardest.
-- What no pad plays is kept as **Left over** and plays along, so nothing goes missing.
-- The clean score is an estimate, typically 15 to 25 points off on test songs with known sounds.
+- With all layers on, a board sounds like the original. How well a single layer stands alone depends on the song: drums, bass and voices come out cleanest, and quiet instruments behind loud ones are the hardest.
+- The clean score says how much of what is heard at a pad's pitches and moments is really that sound.
+- The reader mishears words now and then, above all in dense choruses and in shouts of a single word. You can rename every pad.
+- Boards from the first version still open, but they sound rougher. Add the song again to get the new quality.
 - On a processor alone, a song can take an hour or more, so keep a laptop plugged in: on battery, it works much more slowly. You can play other boards meanwhile. If you close Padwork, it goes on from there the next time.
 - If the sound crackles, choose **Settings > Response > Safe**.
 - To remove Padwork from Windows, delete its folder and `%LOCALAPPDATA%\Padwork`.
@@ -112,6 +120,7 @@ The tests need no Launchpad and make no sound. On Windows, run them from the Pad
 ## Credits
 
 - Splitters: MVSep Mega 53 instruments (ZFTurbo and MVSep, MIT) and SCNet XL IHF (ZFTurbo, MIT). DrumSep 6 parts (aufr33 and jarredou) was published without a stated license. All three are downloaded with your first song and are not included here.
+- Lyrics reader: Parakeet TDT 0.6B v3 (NVIDIA, CC BY 4.0), in the version for ONNX by the sherpa-onnx project (Apache 2.0). It is downloaded with your first song and not included here.
 - Note finder: Basic Pitch (Spotify, Apache 2.0)
 - Library: GeneralUser GS (S. Christian Collins) and Sonic Pi samples (CC0)
 - Sound: miniaudio (David Reid) and TinySoundFont (Bernhard Schelling, MIT)

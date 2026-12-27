@@ -14,11 +14,11 @@ main() {
     local base="${XDG_DATA_HOME:-$HOME/.local/share}/Padwork"
     local env="$base/python-env" uv="$base/uv/uv" new="$base/new" first=1
     [ -d "$base/app" ] && first=
-    [ "$(df -Pk "$HOME" | awk 'NR==2 {print int($4 / 1000000)}')" -ge 3 ] || stop "Padwork needs 3 GB of free space here, and 5 GB to take songs apart on this device."
+    [ "$(df -Pk "$HOME" | awk 'NR==2 {print int($4 / 1000000)}')" -ge 3 ] || stop "Padwork needs 3 GB of free space here, and 6 GB to take songs apart on this device."
     mkdir -p "$base/uv"
     rm -rf "$new" && mkdir "$new"
 
-    say "Getting Padwork (60 MB)"
+    say "Getting Padwork (76 MB)"
     curl -fL --retry 3 --progress-bar "${PADWORK_FROM:-https://github.com/GreatestPanda/Padwork/archive/refs/heads/main.tar.gz}" |
         tar xz --strip-components=1 -C "$new" || stop "The download did not work. Check the internet connection and run this again."
     [ -f "$new/padwork/app.py" ] || stop "The download is not complete. Please run this again."

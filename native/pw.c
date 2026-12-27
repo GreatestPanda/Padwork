@@ -36,7 +36,8 @@
 #endif
 
 #define SLOTS 2048
-#define VOICES 160
+#define VOICES 256
+#define SR 44100     /* the engine always works at this rate; what goes to another sound card is converted at the very end */
 #define LAYERS 24
 #define PADS 64
 #define LEDS 80 /* 0-63 pads from the top left, 64-71 top round buttons, 72-79 right round buttons */
@@ -47,20 +48,25 @@
 enum { C_PLAY = 1, C_PAUSE, C_SEEK, C_SPEED, C_LOOP, C_WAIT, C_AUTO, C_LGAIN, C_MASTER, C_ORIG, C_HIT, C_LIFT, C_SILENCE, C_ALONG, C_MUTE };
 
 typedef struct { float *pcm; int frames; float gain, tap; int gate; float release; int choke, layer; float col[3]; } Slot;
-typedef struct { int on, slot, delay, pad; int64_t pos, stop; float g, env, step, in, instep; uint32_t age; } Voice;
-typedef struct { double t; float dur, gain; int slot; } Event;
+typedef struct { int on, slot, delay, pad, own; const int16_t *src; int64_t pos, stop, frames; float g, env, step, in, instep; uint32_t age;
+    double slow; int64_t first, old, now; int k; } Voice;  /* slow: played at this speed, but at its own pitch (see stretched) */
+/* What plays when. Times are samples. An event either plays the sound of its slot, or pieces of the song itself: n of them from
+   first on. They start at begin; the pad's moment, the one a player has to hit, is t. */
+typedef struct { int64_t begin, t; float dur, gain; int slot, first, n; } Event;
+typedef struct { int pool, at; int64_t from; int frames; } Piece;     /* at: how long after the beginning of its event */
+typedef struct { int16_t *pcm; int64_t frames; float gain; int stretch; } Pool;
 typedef struct { int type, a; float f, g; } Cmd;
 typedef struct { Cmd q[RING]; atomic_uint w, r; } Ring;
 
 typedef struct Engine {
     Slot slot[SLOTS];
     Voice v[VOICES];
-    Event *ev; uint8_t *evhit; int nev, idx;
+    Event *ev; uint8_t *evhit; int nev, idx; Piece *piece; int npiece; Pool pool[LAYERS + 1];
     int rate, playing, waiting, wait_mode, along, loop_on;
-    double pos, speed, loop_a, loop_b, length;
+    double pos, speed, loop_a, loop_b, length;              /* in samples */
     float orig_mix, orig_now, master, lim, peak[2];
     Slot orig;
-    int autoplay[LAYERS], mute[LAYERS]; float lgain[LAYERS];
+    int autoplay[LAYERS], mute[LAYERS]; float lgain[LAYERS], lnow[LAYERS];
     int map[PADS]; int held[PADS]; uint8_t onpage[SLOTS];
     float level[SLOTS], flash[SLOTS];
     uint32_t age;
@@ -70,6 +76,8 @@ typedef struct Engine {
     float ctrl[16][3]; float idle;
     uint8_t led[LEDS][3], sent[LEDS][3];
     double load; int late; double last_cb;
+    /* conversion to the sound card's rate */
+    int outrate; double phase; float *hist; int nhist; float *work; int nwork; float *sinc;
     /* recording of what was played */
     struct { double t; int slot; float gain, dur; } *rec; int nrec, rec_on; double rec_t; int recheld[SLOTS];
     float *cap; atomic_uint capw, capr; int cap_on;         /* what is heard, handed over for saving */
@@ -120,72 +128,141 @@ static void release_voice(Engine *e, Voice *v, float seconds) {
     float step = 1.0f / fmaxf(1.0f, seconds * e->rate);
     if (v->step == 0 || step > v->step) v->step = step;
 }
-static void start_voice(Engine *e, int s, float g, float dur, int delay, double offset, int pad) {
-    Slot *sl = &e->slot[s];
-    if (!sl->pcm) return;
-    int64_t from = (int64_t)(offset * e->rate);
-    if (from >= sl->frames) return;
-    Voice *best = NULL; uint32_t oldest = 0xffffffffu;
+static Voice *free_voice(Engine *e) {
+    Voice *best = &e->v[0];
     for (int i = 0; i < VOICES; i++) {
         Voice *v = &e->v[i];
-        if (v->on && (v->slot == s || (sl->choke && e->slot[v->slot].choke == sl->choke)) && v->delay <= 0)
-            release_voice(e, v, v->slot == s ? 0.012f : 0.02f);
-        if (!v->on) { if (!best || best->on) best = v; }
-        else if ((!best || best->on) && v->age < oldest) { oldest = v->age; best = v; }
+        if (!v->on) { best = v; break; }
+        if (v->age < best->age) best = v;
     }
-    Voice *v = best;
-    memset(v, 0, sizeof *v);
-    v->on = 1; v->slot = s; v->delay = delay; v->pos = from; v->pad = pad; v->g = g; v->env = 1; v->age = ++e->age;
-    v->stop = dur > 0 ? from + (int64_t)(dur * e->rate) : -1;
-    v->in = from ? 0.0f : 1.0f; v->instep = 1.0f / (0.004f * e->rate);
-    if (v->g > 0.0005f) { e->flash[s] = 1; e->level[s] = 1; }
+    memset(best, 0, sizeof *best);
+    best->on = 1; best->env = best->in = 1; best->stop = -1; best->age = ++e->age; best->instep = 1.0f / (0.004f * e->rate);
+    return best;
+}
+static int is_off(Engine *e, int slot) { return e->mute[e->slot[slot].layer]; }
+static void show(Engine *e, int s, float g, int own) { if (g > 0.0005f && (own || !is_off(e, s))) { e->flash[s] = 1; e->level[s] = 1; } }
+/* one pad has one sound at a time, and closing a hi-hat ends the open one */
+static void make_room(Engine *e, int s) {
+    int choke = e->slot[s].choke;
+    for (int i = 0; i < VOICES; i++) {
+        Voice *v = &e->v[i];
+        if (v->on && v->delay <= 0 && (v->slot == s || (choke && e->slot[v->slot].choke == choke))) release_voice(e, v, v->slot == s ? 0.012f : 0.02f);
+    }
+}
+/* Slower without getting lower: the piece is laid out again in overlapping grains of 46 ms, and every grain starts where it
+   continues the one before it best (WSOLA). The first moment of a piece is played as it is, so a stroke stays one stroke. */
+#define GRAIN 1024
+static float fadein[GRAIN];
+static void grain(Voice *v) {
+    int64_t done = (int64_t)(v->k / GRAIN) * GRAIN, whole = v->frames - v->first, keep = 3 * GRAIN;
+    double out = whole / v->slow, at = done < keep || whole <= keep ? (double)done : keep + (done - keep) * (double)(whole - keep) / (out - keep);
+    int64_t goal = v->first + (int64_t)at, next = v->now + GRAIN, best = next;
+    v->old = v->now;
+    if (done >= keep) {
+        const int reach = 512; float top = -1e30f; best = goal;
+        for (int d = -reach; d <= reach; d += 4) {
+            int64_t p = goal + d; float c = 0, e = 1;
+            if (p < v->first || p + GRAIN >= v->frames || next + GRAIN >= v->frames) continue;
+            for (int j = 0; j < GRAIN; j += 4) { float a = v->src[2 * (p + j)] + v->src[2 * (p + j) + 1], b = v->src[2 * (next + j)] + v->src[2 * (next + j) + 1]; c += a * b; e += a * a; }
+            c /= sqrtf(e); if (c > top) { top = c; best = p; }
+        }
+    }
+    v->now = best;
+}
+static int stretched(Voice *v, float *l, float *r) {        /* 0 when the piece is over */
+    if (++v->k % GRAIN == 0) { if (v->k == 0) v->old = v->now - GRAIN; else grain(v); }
+    int j = v->k % GRAIN; int64_t a = v->old + GRAIN + j, b = v->now + j;
+    if (b >= v->frames || v->k >= (v->frames - v->first) / v->slow) return 0;
+    float w = v->k < GRAIN ? 1.0f : fadein[j]; const int16_t *q = v->src + 2 * b;
+    *l = q[0] * w; *r = q[1] * w;
+    if (w < 1 && a < v->frames) { q = v->src + 2 * a; *l += q[0] * (1 - w); *r += q[1] * (1 - w); }
+    return 1;
+}
+/* the sound of a slot. pad: the pad that holds it, or -1. own: played by the player, so muting its layer does not matter */
+static void start_voice(Engine *e, int s, float g, double dur, int delay, double offset, int pad, int own) {
+    Slot *sl = &e->slot[s];
+    int64_t from = (int64_t)offset;
+    if (!sl->pcm || from >= sl->frames) return;
+    make_room(e, s);
+    Voice *v = free_voice(e);
+    v->slot = s; v->delay = delay; v->pos = from; v->frames = sl->frames; v->pad = pad; v->own = own; v->g = g;
+    v->stop = dur > 0 ? from + (int64_t)dur : -1;
+    if (from) v->in = 0;
+    show(e, s, g, own);
+}
+/* the pieces of the song that belong to an event. skip: how many samples of it are over already */
+static void start_pieces(Engine *e, Event *q, float g, int delay, int64_t skip, int own) {
+    if (own) make_room(e, q->slot);
+    for (int i = q->first; i < q->first + q->n; i++) {
+        Piece *p = &e->piece[i]; Pool *o = &e->pool[p->pool];
+        int64_t from = skip - p->at, wait = 0;
+        if (from < 0) { wait = -from; from = 0; }
+        if (!o->pcm || from >= p->frames - 1) continue;
+        Voice *v = free_voice(e);
+        v->slot = q->slot; v->delay = delay + (int)wait; v->src = o->pcm + 2 * p->from; v->pos = from; v->frames = p->frames; v->pad = -1; v->own = own; v->g = g * o->gain / 32767.0f;
+        if (from) v->in = 0;
+        if (e->speed != 1.0 && o->stretch) { v->slow = e->speed; v->first = v->old = v->now = from; v->k = -1; }
+    }
+    show(e, q->slot, g, own);
 }
 static void silence(Engine *e, float sec) { for (int i = 0; i < VOICES; i++) if (e->v[i].on) release_voice(e, &e->v[i], sec); }
 
 static int first_event(Engine *e, double t) {
     int a = 0, b = e->nev;
-    while (a < b) { int m = (a + b) / 2; if (e->ev[m].t < t) a = m + 1; else b = m; }
+    while (a < b) { int m = (a + b) / 2; if (e->ev[m].begin < t) a = m + 1; else b = m; }
     return a;
 }
 /* a sound is the player's job only if its layer is theirs and its pad is on the page they are looking at */
-static int is_off(Engine *e, int slot) { return e->mute[e->slot[slot].layer]; }
 static int is_user(Engine *e, int slot) { return e->along && e->onpage[slot] && !is_off(e, slot) && !e->autoplay[e->slot[slot].layer]; }
 
+/* the song itself plays an event. late: how many samples of it have passed already */
+static void play_event(Engine *e, Event *q, int delay, double late) {
+    Slot *s = &e->slot[q->slot];
+    if (q->n) { start_pieces(e, q, e->lgain[s->layer], delay, (int64_t)(e->pool[e->piece[q->first].pool].stretch ? late * e->speed : late), 0); return; }
+    double dur = q->dur > 0 ? q->dur * e->rate / e->speed - late : 0;
+    if (q->dur > 0 && dur < 1) return;
+    start_voice(e, q->slot, q->gain * s->gain * e->lgain[s->layer], dur, delay, late, -1, 0);
+}
 static void chase(Engine *e) { /* long sounds that were already ringing when playback starts here */
-    for (int i = e->idx - 1; i >= 0 && e->ev[i].t > e->pos - 12; i--) {
-        Event *q = &e->ev[i]; Slot *s = &e->slot[q->slot];
-        if (is_user(e, q->slot) || is_off(e, q->slot) || !s->pcm) continue;
-        double into = (e->pos - q->t) / e->speed, len = (double)s->frames / e->rate;
-        if (q->dur > 0 && q->dur / e->speed < len) len = q->dur / e->speed;
-        if (into > 0.02 && into < len - 0.05)
-            start_voice(e, q->slot, q->gain * s->gain * e->lgain[s->layer], q->dur > 0 ? (float)(len - into) : 0, 0, into, -1);
+    for (int i = e->idx - 1; i >= 0 && e->ev[i].begin > e->pos - 20.0 * e->rate; i--) {
+        Event *q = &e->ev[i];
+        if (is_user(e, q->slot)) continue;
+        double late = (e->pos - q->begin) / e->speed, len = 0;
+        if (q->n) for (int k = q->first; k < q->first + q->n; k++) len = fmax(len, e->piece[k].at + e->piece[k].frames);
+        else { len = e->slot[q->slot].frames; if (q->dur > 0) len = fmin(len, q->dur * e->rate / e->speed); }
+        if (q->n && e->pool[e->piece[q->first].pool].stretch) len /= e->speed;
+        if (late < len - 0.02 * e->rate) play_event(e, q, 0, late);
     }
 }
 static void seek(Engine *e, double t) {
     silence(e, 0.02f);
-    e->pos = t < 0 ? 0 : t; e->idx = first_event(e, e->pos - 1e-6); e->waiting = 0;
-    for (int i = e->idx; i < e->nev; i++) e->evhit[i] = 0;
+    e->pos = t < 0 ? 0 : floor(t + 0.5); e->idx = first_event(e, e->pos); e->waiting = 0;
+    memset(e->evhit + e->idx, 0, e->nev - e->idx);
     if (e->playing) chase(e);
 }
 
 /* a pad (or mouse click) starts a sound */
 static void hit(Engine *e, int slot, int pad, float vel) {
     if (slot < 0 || slot >= SLOTS || !e->slot[slot].pcm) return;
-    Slot *s = &e->slot[slot];
-    float g = s->tap, dur = 0; int matched = 0;
-    if (e->playing && e->along && is_user(e, slot)) {
-        double early = e->wait_mode ? 0.35 : 0.18, bestd = 9; int best = -1;
-        for (int i = first_event(e, e->pos - 0.18 * e->speed); i < e->nev && e->ev[i].t <= e->pos + early * e->speed; i++)
-            if (e->ev[i].slot == slot && !e->evhit[i]) { double d = fabs(e->ev[i].t - e->pos); if (d < bestd) { bestd = d; best = i; } }
+    Slot *s = &e->slot[slot]; Event *q = NULL;
+    float g = s->tap;
+    if (e->playing && e->along && is_user(e, slot)) {      /* which place in the song is meant? The nearest one that is still open. */
+        double early = (e->wait_mode ? 0.35 : 0.18) * e->rate * e->speed, late = 0.18 * e->rate * e->speed, closest = 1e18; int best = -1;
+        for (int i = first_event(e, e->pos - late - 0.3 * e->rate); i < e->nev && e->ev[i].begin <= e->pos + early; i++) {
+            double d = e->ev[i].t - e->pos;
+            if (e->ev[i].slot == slot && e->evhit[i] != 1 && d <= early && d >= -late && fabs(d) < closest) { closest = fabs(d); best = i; }
+        }
         if (best >= 0) {
-            double off = (e->pos - e->ev[best].t) / e->speed;
-            e->evhit[best] = 1; e->hits++; e->offs += off; e->offs2 += off * off;
-            g = e->ev[best].gain; dur = e->ev[best].dur / e->speed; matched = 1;
+            double off = (e->pos - e->ev[best].t) / e->speed / e->rate;
+            if (e->evhit[best] == 2) e->misses--;           /* it came late, but it came */
+            e->evhit[best] = 1; e->hits++; e->offs += off; e->offs2 += off * off; q = &e->ev[best]; g = q->gain;
         }
     }
-    start_voice(e, slot, g * s->gain * vel * e->lgain[s->layer], dur, 0, 0, matched || !s->gate ? -1 : pad);
+    double dur = q ? q->dur * e->rate / e->speed : 0;
+    if (q && q->n) start_pieces(e, q, vel * e->lgain[s->layer], 0, q->t - q->begin, 1);
+    else start_voice(e, slot, g * s->gain * vel * e->lgain[s->layer], dur, 0, 0, q || !s->gate ? -1 : pad, 1);
     if (e->rec_on && e->nrec < 200000) {
-        e->rec[e->nrec].t = e->rec_t; e->rec[e->nrec].slot = slot; e->rec[e->nrec].gain = g * vel; e->rec[e->nrec].dur = dur;
+        e->rec[e->nrec].t = e->rec_t; e->rec[e->nrec].slot = slot; e->rec[e->nrec].gain = g * vel; e->rec[e->nrec].dur = (float)(dur / e->rate);
         e->recheld[slot] = e->nrec++;
     }
 }
@@ -198,17 +275,15 @@ static void lift(Engine *e, int slot, int pad) {
 
 static void command(Engine *e, Cmd *c) {
     switch (c->type) {
-    case C_PLAY: if (!e->playing) { e->playing = 1; e->idx = first_event(e, e->pos - 1e-6); chase(e); } break;
+    case C_PLAY: if (!e->playing) { e->playing = 1; e->pos = floor(e->pos + 0.5); e->idx = first_event(e, e->pos); chase(e); } break;
     case C_PAUSE: e->playing = 0; e->waiting = 0; silence(e, 0.04f); break;
-    case C_SEEK: seek(e, c->f); break;
+    case C_SEEK: seek(e, c->f * (double)e->rate); break;
     case C_SPEED: e->speed = c->f; break;
-    case C_LOOP: e->loop_on = c->a; e->loop_a = c->f; e->loop_b = c->g; break;
+    case C_LOOP: e->loop_on = c->a; e->loop_a = floor(c->f * (double)e->rate); e->loop_b = floor(c->g * (double)e->rate); break;
     case C_WAIT: e->wait_mode = c->a; e->waiting = 0; break;
     case C_ALONG: e->along = c->a; e->waiting = 0; break;
     case C_AUTO: e->autoplay[c->a] = c->f > 0; break;
-    case C_MUTE: e->mute[c->a] = c->f > 0; /* the song stops playing this layer; its pads still work by hand */
-        if (c->f > 0) for (int i = 0; i < VOICES; i++) if (e->v[i].on && e->v[i].pad < 0 && e->slot[e->v[i].slot].layer == c->a) release_voice(e, &e->v[i], 0.03f);
-        break;
+    case C_MUTE: e->mute[c->a] = c->f > 0; break;          /* the song stops playing this layer; its pads still work by hand */
     case C_LGAIN: e->lgain[c->a] = c->f;
         if (c->f <= 0) for (int i = 0; i < VOICES; i++) if (e->v[i].on && e->slot[e->v[i].slot].layer == c->a) release_voice(e, &e->v[i], 0.03f);
         break;
@@ -223,38 +298,40 @@ static void command(Engine *e, Cmd *c) {
 /* ------------------------------------------------------------------ mixing */
 
 static int chord_done(Engine *e) {
-    double t = e->ev[e->idx].t;
-    for (int i = e->idx; i < e->nev && e->ev[i].t <= t + 0.03; i++)
-        if (is_user(e, e->ev[i].slot) && !e->evhit[i]) return 0;
+    int64_t t = e->ev[e->idx].begin;
+    for (int i = e->idx; i < e->nev && e->ev[i].begin <= t + 0.03 * e->rate; i++)
+        if (is_user(e, e->ev[i].slot) && e->evhit[i] != 1) return 0;
     return 1;
 }
 
+/* starts everything that is due in the next n samples. Positions are whole samples as long as the song plays at its own speed,
+   so pieces that were cut apart meet again exactly. */
 static void sequence(Engine *e, int n) {
-    double dt = e->speed / e->rate; int i = 0;
+    int i = 0;
     while (i < n && e->playing) {
         if (e->waiting) { if (!chord_done(e)) return; e->waiting = 0; }
-        double stop = e->pos + (n - i) * dt;
-        if (e->loop_on && e->loop_b > e->loop_a + 0.05 && e->pos < e->loop_b && stop >= e->loop_b) stop = e->loop_b;
-        if (e->idx < e->nev && e->ev[e->idx].t < stop) {
+        double stop = e->pos + (n - i) * e->speed;
+        int loop = e->loop_on && e->loop_b > e->loop_a + 0.05 * e->rate;
+        if (loop && e->pos < e->loop_b && stop >= e->loop_b) stop = e->loop_b;
+        if (e->idx < e->nev && e->ev[e->idx].begin < stop) {
             Event *q = &e->ev[e->idx];
-            int k = (int)ceil((q->t - e->pos) / dt - 1e-9); if (k < 0) k = 0; if (k > n - i) k = n - i;
-            i += k; e->pos += k * dt;
+            int k = (int)ceil((q->begin - e->pos) / e->speed - 1e-6); if (k < 0) k = 0; if (k > n - i) k = n - i;
+            i += k; e->pos += k * e->speed;
             if (is_user(e, q->slot)) {
-                if (!e->evhit[e->idx]) { if (e->wait_mode) { e->pos = q->t; e->waiting = 1; return; } e->evhit[e->idx] = 2; e->misses++; }
-            } else if (!is_off(e, q->slot)) {
-                Slot *s = &e->slot[q->slot];
-                start_voice(e, q->slot, q->gain * s->gain * e->lgain[s->layer], (float)(q->dur / e->speed), i < n ? i : n - 1, 0, -1);
-            }
+                if (!e->evhit[e->idx]) { if (e->wait_mode) { e->pos = q->begin; e->waiting = 1; return; } e->evhit[e->idx] = 2; e->misses++; }
+            } else play_event(e, q, i < n ? i : n - 1, 0);
             e->idx++;
             continue;
         }
-        int k = (int)ceil((stop - e->pos) / dt - 1e-9); if (k < 1) k = 1; if (k > n - i) k = n - i;
-        i += k; e->pos += k * dt;
-        if (e->loop_on && e->loop_b > e->loop_a + 0.05 && e->pos >= e->loop_b - 1e-9 && e->pos < e->loop_b + 0.5) {
-            e->pos = e->loop_a; e->idx = first_event(e, e->pos - 1e-6);
-            for (int j = e->idx; j < e->nev; j++) e->evhit[j] = 0;
+        int k = (int)ceil((stop - e->pos) / e->speed - 1e-6); if (k < 1) k = 1; if (k > n - i) k = n - i;
+        i += k; e->pos += k * e->speed;
+        if (loop && e->pos >= e->loop_b - 1e-6 && e->pos < e->loop_b + 0.5 * e->rate) {
+            for (int v = 0; v < VOICES; v++) if (e->v[v].on && e->v[v].src && !e->v[v].own) release_voice(e, &e->v[v], 0.006f);
+            e->pos = e->loop_a; e->idx = first_event(e, e->pos);
+            memset(e->evhit + e->idx, 0, e->nev - e->idx);
+            chase(e);
         }
-        if (e->pos > e->length + 1.0) { e->playing = 0; e->waiting = 0; }
+        if (e->pos > e->length + e->rate) { e->playing = 0; e->waiting = 0; }
     }
 }
 
@@ -269,30 +346,37 @@ static void mix(Engine *e, float *out, int n) {
     if (e->rec_on) e->rec_t += (double)n / e->rate;
     float sounds = 1.0f - e->orig_mix;                      /* crossfade: rebuilt from the pads <-> original file */
     int have = e->orig.pcm != NULL;
-    float o0 = e->orig_now, target = was && have ? e->orig_mix : 0.0f, os = 1.0f / (0.006f * e->rate);
+    float o0 = e->orig_now, target = was && have ? e->orig_mix : 0.0f, os = 1.0f / (0.006f * e->rate), lnew[LAYERS];
+    for (int l = 0; l < LAYERS; l++) { float to = e->mute[l] ? 0 : 1, st = n / (0.02f * e->rate); lnew[l] = to > e->lnow[l] ? fminf(to, e->lnow[l] + st) : fmaxf(to, e->lnow[l] - st); }
     for (int i = 0; i < VOICES; i++) {
         Voice *v = &e->v[i];
         if (!v->on) continue;
         Slot *s = &e->slot[v->slot];
-        if (!s->pcm) { v->on = 0; continue; }
-        float g = v->g * ((v->pad < 0 && have && e->playing && e->speed == 1.0) ? sounds : 1.0f), pk = 0;
+        if (!v->src && !s->pcm) { v->on = 0; continue; }
+        if (v->delay >= n) { v->delay -= n; continue; }
+        /* what the song plays by itself follows the switches of its layer, and makes way for the original while that is asked for */
+        float g = v->g * (!v->own && have && e->playing && e->speed == 1.0 ? sounds : 1.0f), pk = 0;
+        float on0 = v->own ? 1 : e->lnow[s->layer], on1 = v->own ? 1 : lnew[s->layer], onstep = (on1 - on0) / n;
         int k = v->delay; v->delay = 0;
         for (; k < n; k++) {
-            if (v->pos >= s->frames) { v->on = 0; break; }
+            if (v->pos >= v->frames) { v->on = 0; break; }
             if (v->stop >= 0 && v->pos >= v->stop && v->step == 0) v->step = 1.0f / fmaxf(1.0f, s->release * e->rate);
-            float a = g * v->env;
+            float a = g * v->env * (on0 + onstep * k);
             if (v->in < 1) { a *= v->in; v->in += v->instep; }
-            float l = s->pcm[2 * v->pos] * a, r = s->pcm[2 * v->pos + 1] * a;
+            float l, r;
+            if (v->slow > 0) { if (!stretched(v, &l, &r)) { v->on = 0; break; } l *= a; r *= a; }
+            else if (v->src) { l = v->src[2 * v->pos] * a; r = v->src[2 * v->pos + 1] * a; } else { l = s->pcm[2 * v->pos] * a; r = s->pcm[2 * v->pos + 1] * a; }
             out[2 * k] += l; out[2 * k + 1] += r;
             float m = fabsf(l) + fabsf(r); if (m > pk) pk = m;
-            v->pos++;
+            if (!(v->slow > 0)) v->pos++;
             if (v->step > 0) { v->env -= v->step; if (v->env <= 0) { v->on = 0; break; } }
         }
         float shown = fminf(1.0f, sqrtf(pk) * 1.1f);
         if (shown > e->level[v->slot]) e->level[v->slot] = shown;
     }
+    memcpy(e->lnow, lnew, sizeof lnew);
     if (have && (target > 0 || o0 > 0)) {
-        int64_t p = (int64_t)llround(start * e->rate);
+        int64_t p = (int64_t)llround(start);
         for (int k = 0; k < n; k++) {
             if (o0 < target) o0 = fminf(target, o0 + os); else if (o0 > target) o0 = fmaxf(target, o0 - os);
             if (p + k >= 0 && p + k < e->orig.frames) { out[2 * k] += e->orig.pcm[2 * (p + k)] * o0; out[2 * k + 1] += e->orig.pcm[2 * (p + k) + 1] * o0; }
@@ -323,13 +407,49 @@ static void mix(Engine *e, float *out, int n) {
     unlock(e);
 }
 
+/* ---- the sound card runs at another speed (48000, mostly): one careful conversion of the finished mix */
+#define TAPS 32                                             /* on each side */
+#define STEPS 512
+static double bessel0(double x) { double s = 1, t = 1; for (int k = 1; k < 40; k++) { t *= (x / 2 / k) * (x / 2 / k); s += t; if (t < 1e-12 * s) break; } return s; }
+static void conversion(Engine *e, int outrate) {
+    e->outrate = outrate; e->phase = 0;
+    free(e->sinc); free(e->hist); free(e->work); e->sinc = NULL; e->hist = NULL; e->work = NULL;
+    if (outrate == e->rate) return;
+    double cut = outrate < e->rate ? 0.96 * outrate / e->rate : 0.98;
+    e->sinc = malloc(sizeof(float) * 2 * TAPS * (STEPS + 1));
+    for (int p = 0; p <= STEPS; p++) {
+        double sum = 0; float *h = e->sinc + p * 2 * TAPS;
+        for (int k = 0; k < 2 * TAPS; k++) {
+            double x = k - (TAPS - 1) - (double)p / STEPS, w = fabs(x) < TAPS ? bessel0(9.0 * sqrt(1 - (x / TAPS) * (x / TAPS))) / bessel0(9.0) : 0;
+            h[k] = (float)((fabs(x) < 1e-9 ? cut : sin(M_PI * x * cut) / (M_PI * x)) * w); sum += h[k];
+        }
+        for (int k = 0; k < 2 * TAPS; k++) h[k] /= (float)sum;
+    }
+    e->hist = calloc(2 * 2 * TAPS, sizeof(float));
+}
+static void mix_converted(Engine *e, float *out, int n) {
+    double step = (double)e->rate / e->outrate; int need = (int)floor(e->phase + n * step), keep = 2 * TAPS;
+    if (need + keep > e->nwork || !e->work) { free(e->work); e->nwork = need + keep + 4096; e->work = malloc(sizeof(float) * 2 * e->nwork); }
+    float *w = e->work;
+    memcpy(w, e->hist, sizeof(float) * 2 * keep);
+    for (int i = 0; i < need; i += 256) mix(e, w + 2 * (keep + i), need - i < 256 ? need - i : 256);
+    for (int i = 0; i < n; i++) {
+        double x = e->phase + i * step; int c = (int)floor(x); double f = (x - c) * STEPS; int p = (int)f; float a = (float)(f - p);
+        const float *h = e->sinc + p * 2 * TAPS, *g = h + 2 * TAPS, *q = w + 2 * c; float l = 0, r = 0;
+        for (int k = 0; k < 2 * TAPS; k++) { float v = h[k] + (g[k] - h[k]) * a; l += q[2 * k] * v; r += q[2 * k + 1] * v; }
+        out[2 * i] = l; out[2 * i + 1] = r;
+    }
+    memmove(e->hist, w + 2 * need, sizeof(float) * 2 * keep);
+    e->phase += n * step - need;
+}
+
 static void on_audio(ma_device *d, void *out, const void *in, ma_uint32 n) {
     Engine *e = d->pUserData; (void)in;
     double t = now_s();
-    if (e->last_cb > 0 && t - e->last_cb > 3.5 * n / e->rate + 0.004) e->late++;
+    if (e->last_cb > 0 && t - e->last_cb > 3.5 * n / e->outrate + 0.004) e->late++;
     e->last_cb = t;
-    mix(e, out, (int)n);
-    double l = (now_s() - t) * e->rate / n;
+    if (e->outrate == e->rate) mix(e, out, (int)n); else mix_converted(e, out, (int)n);
+    double l = (now_s() - t) * e->outrate / n;
     e->load += (l - e->load) * 0.05;
 }
 
@@ -344,8 +464,8 @@ static void paint(Engine *e, float dt) {
     memset(hint, 0, sizeof hint); memset(now, 0, sizeof now);
     lock(e);
     if (e->playing && e->along) {
-        double lead = 0.9 * e->speed;
-        for (int i = first_event(e, e->pos - 0.1 * e->speed); i < e->nev && e->ev[i].t < e->pos + lead; i++) {
+        double lead = 0.9 * e->rate * e->speed;
+        for (int i = first_event(e, e->pos - 0.1 * e->rate * e->speed); i < e->nev && e->ev[i].begin < e->pos + lead; i++) {
             if (e->evhit[i] || !is_user(e, e->ev[i].slot)) continue;
             double d = (e->ev[i].t - e->pos) / lead; float h = (float)(d <= 0 ? 1 : 1 - d);
             for (int p = 0; p < PADS; p++) if (e->map[p] == e->ev[i].slot) {
@@ -612,10 +732,11 @@ API Engine *pw_new(int rate) {
 #ifndef _WIN32
     pthread_mutex_init(&e->out_lock, NULL);
 #endif
-    e->rate = rate; e->speed = 1; e->master = 0.9f; e->lim = 1; e->idle = 0.16f;
+    (void)rate; e->rate = e->outrate = SR; e->speed = 1; e->master = 0.9f; e->lim = 1; e->idle = 0.16f;
     atomic_flag_clear(&e->lock);
-    for (int i = 0; i < LAYERS; i++) { e->autoplay[i] = 1; e->lgain[i] = 1; }
+    for (int i = 0; i < LAYERS; i++) { e->autoplay[i] = 1; e->lgain[i] = e->lnow[i] = 1; }
     for (int i = 0; i < PADS; i++) e->map[i] = e->held[i] = -1;
+    for (int i = 0; i < GRAIN; i++) fadein[i] = (float)(0.5 - 0.5 * cos(M_PI * (i + 0.5) / GRAIN));
     return e;
 }
 API int pw_audio_open(Engine *e, int device, int period_frames, int null_backend) {
@@ -633,9 +754,9 @@ API int pw_audio_open(Engine *e, int device, int period_frames, int null_backend
     c.periodSizeInFrames = period_frames; c.periods = 3; c.performanceProfile = ma_performance_profile_low_latency;
     c.dataCallback = on_audio; c.pUserData = e; c.wasapi.noAutoConvertSRC = MA_TRUE;
     if (ma_device_init(&e->ctx, &c, &e->dev) != MA_SUCCESS) return -3;
-    e->have_dev = 1; e->rate = (int)e->dev.sampleRate;
+    e->have_dev = 1; conversion(e, (int)e->dev.sampleRate);
     ma_device_get_name(&e->dev, ma_device_type_playback, e->devname, sizeof e->devname, NULL);
-    return e->rate;
+    return e->outrate;
 }
 API int pw_audio_start(Engine *e) { e->last_cb = 0; e->late = 0; return e->have_dev && ma_device_start(&e->dev) == MA_SUCCESS; }
 API void pw_audio_stop(Engine *e) { if (e->have_dev) ma_device_stop(&e->dev); }
@@ -796,13 +917,12 @@ API void pw_free(Engine *e) {
     if (e->have_dev) ma_device_uninit(&e->dev);
     if (e->have_ctx) ma_context_uninit(&e->ctx);
     for (int i = 0; i < SLOTS; i++) free(e->slot[i].pcm);
-    free(e->orig.pcm); free(e->ev); free(e->evhit); free(e->rec); free(e->cap);
+    for (int i = 0; i <= LAYERS; i++) free(e->pool[i].pcm);
+    free(e->orig.pcm); free(e->ev); free(e->evhit); free(e->piece); free(e->rec); free(e->cap); free(e->sinc); free(e->hist); free(e->work);
     if (gone) free(e);
 }
 
 /* ------------------------------------------------------------------ sounds */
-
-static double bessel0(double x) { double s = 1, t = 1; for (int k = 1; k < 40; k++) { t *= (x / 2 / k) * (x / 2 / k); s += t; if (t < 1e-12 * s) break; } return s; }
 
 /* high-quality conversion to the sound card's own rate, done once when a sound is loaded */
 static float *convert(const float *in, int n, int from, int to, int *out_n) {
@@ -842,13 +962,33 @@ API void pw_slot(Engine *e, int id, float gain, float tap, int gate, float relea
     s->gain = gain; s->tap = tap; s->gate = gate; s->release = release; s->choke = choke; s->layer = layer % LAYERS; s->col[0] = r; s->col[1] = g; s->col[2] = b;
     unlock(e);
 }
-API void pw_events(Engine *e, const double *t, const float *dur, const float *gain, const int *slot, int n, double length) {
-    Event *ev = malloc(sizeof(Event) * (n + 1)); uint8_t *h = calloc(n + 1, 1);
-    for (int i = 0; i < n; i++) { ev[i].t = t[i]; ev[i].dur = dur[i]; ev[i].gain = gain[i]; ev[i].slot = slot[i]; }
+/* a long recording that pieces are taken from; i: which one (0 to LAYERS), gain: what the loudest possible
+   sample stands for, stretch: whether its pieces get longer when the song is slowed down (drums do not) */
+API void pw_pool(Engine *e, int i, const int16_t *stereo, int64_t frames, float gain, int stretch) {
+    if (i < 0 || i > LAYERS) return;
+    int16_t *p = frames > 0 ? malloc(sizeof(int16_t) * 2 * (size_t)frames) : NULL;
+    if (p) memcpy(p, stereo, sizeof(int16_t) * 2 * (size_t)frames);
     lock(e);
-    Event *o = e->ev; uint8_t *oh = e->evhit; e->ev = ev; e->evhit = h; e->nev = n; e->length = length; e->idx = first_event(e, e->pos); e->waiting = 0;
+    int16_t *old = e->pool[i].pcm; int64_t n = e->pool[i].frames;
+    for (int k = 0; k < VOICES; k++) { Voice *v = &e->v[k]; if (v->on && old && v->src >= old && v->src < old + 2 * n) v->on = 0; }
+    e->pool[i].pcm = p; e->pool[i].frames = p ? frames : 0; e->pool[i].gain = gain; e->pool[i].stretch = stretch;
     unlock(e);
-    free(o); free(oh);
+    free(old);
+}
+/* what plays when: n events in order of their beginnings, and the m pieces they are made of (see Event and Piece) */
+API void pw_events(Engine *e, const int64_t *begin, const int64_t *t, const float *dur, const float *gain, const int *slot, const int *first, const int *count, int n,
+                   const int *pool, const int *at, const int64_t *from, const int *frames, int m, double seconds) {
+    Event *ev = malloc(sizeof(Event) * (n + 1)); uint8_t *h = calloc(n + 1, 1); Piece *pc = malloc(sizeof(Piece) * (m + 1));
+    for (int i = 0; i < n; i++) ev[i] = (Event){begin[i], t[i], dur[i], gain[i], slot[i], first[i], count[i]};
+    lock(e);
+    for (int i = 0; i < m; i++) {                           /* nothing may reach past the end of its recording */
+        int64_t left = pool[i] >= 0 && pool[i] <= LAYERS ? e->pool[pool[i]].frames - from[i] : 0;
+        pc[i] = (Piece){left > 0 ? pool[i] : 0, at[i], left > 0 ? from[i] : 0, left > 0 ? (int)(frames[i] < left ? frames[i] : left) : 0};
+    }
+    Event *o = e->ev; uint8_t *oh = e->evhit; Piece *op = e->piece;
+    e->ev = ev; e->evhit = h; e->piece = pc; e->nev = n; e->npiece = m; e->length = seconds * e->rate; e->idx = first_event(e, e->pos); e->waiting = 0;
+    unlock(e);
+    free(o); free(oh); free(op);
 }
 API void pw_clear(Engine *e) {
     lock(e); e->playing = e->waiting = 0; e->pos = 0; e->nev = e->idx = 0; e->hits = e->misses = 0; e->offs = e->offs2 = 0;
@@ -858,6 +998,7 @@ API void pw_clear(Engine *e) {
     unlock(e);
     for (int i = 0; i < SLOTS; i++) if (e->slot[i].pcm) swap_pcm(e, &e->slot[i], NULL, 0, i);
     swap_pcm(e, &e->orig, NULL, 0, -1);
+    for (int i = 0; i <= LAYERS; i++) pw_pool(e, i, NULL, 0, 1, 0);
 }
 API void pw_map(Engine *e, const int *slots) {
     lock(e); memcpy(e->map, slots, sizeof e->map); memset(e->onpage, 0, sizeof e->onpage);
@@ -871,7 +1012,7 @@ API void pw_leds(Engine *e, uint8_t *out) { memcpy(out, e->led, sizeof e->led); 
 API void pw_paint(Engine *e, float dt) { paint(e, dt); }
 API int pw_poll(Engine *e, int *type, int *a) { Cmd c; if (!pull(&e->out, &c)) return 0; *type = c.type; *a = c.a; return 1; }
 API void pw_state(Engine *e, double *o) {
-    o[0] = e->pos; o[1] = e->playing; o[2] = e->waiting; o[3] = e->peak[0]; o[4] = e->peak[1]; o[5] = e->hits; o[6] = e->misses;
+    o[0] = e->pos / e->rate; o[1] = e->playing; o[2] = e->waiting; o[3] = e->peak[0]; o[4] = e->peak[1]; o[5] = e->hits; o[6] = e->misses;
     o[7] = e->hits ? e->offs / e->hits : 0; o[8] = e->load; o[9] = e->late; o[10] = e->rate; int n = 0;
     for (int i = 0; i < VOICES; i++) n += e->v[i].on;
     o[11] = n; o[12] = e->rec_on ? e->rec_t : 0; o[13] = e->nrec; o[14] = e->hits ? sqrt(fmax(0, e->offs2 / e->hits - (e->offs / e->hits) * (e->offs / e->hits))) : 0;
@@ -902,6 +1043,12 @@ API int pw_recorded(Engine *e, double *t, int *slot, float *gain, float *dur, in
 }
 /* the same mixer, without a sound card: used for saving to a file and for tests */
 API void pw_render(Engine *e, float *out, int frames) { for (int i = 0; i < frames; i += 256) mix(e, out + 2 * i, frames - i < 256 ? frames - i : 256); }
+/* and the way a sound card with another rate gets it, in blocks of an odd size */
+API void pw_render_at(Engine *e, float *out, int frames, int outrate) {
+    conversion(e, outrate);
+    for (int i = 0; i < frames; i += 443) { int k = frames - i < 443 ? frames - i : 443; if (outrate == e->rate) mix(e, out + 2 * i, k); else mix_converted(e, out + 2 * i, k); }
+    conversion(e, e->rate);
+}
 
 /* ------------------------------------------------------------------ library instruments (.sf2) */
 
